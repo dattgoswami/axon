@@ -81,8 +81,6 @@ async fn main() -> anyhow::Result<()> {
 
     // ── App State ────────────────────────────────────────────────────────────
     let state = Arc::new(AppState::new(app_config.clone(), assembler, kv_arena));
-    // Override the state's internal metrics with the shared instance.
-    // (Simplification: use the metrics field directly from state in production.)
 
     // Register the pre-loaded default model.
     {

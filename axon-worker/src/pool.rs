@@ -6,10 +6,6 @@
 //!
 //! `spawn_blocking` moves CPU work off the Tokio pool, preventing inference
 //! from stalling the async runtime on Tokio threads.
-//!
-//! ⚡ Gotcha: `spawn_blocking` returns `JoinHandle<Result<T, JoinError>>`.
-//! The closure also returns `Result<Vec<_>, InferenceError>`, so calling `.await`
-//! gives `Result<Result<Vec<_>, InferenceError>, JoinError>` — hence the double `??`.
 
 use axon_cache::arena::KvArena;
 use axon_core::{
