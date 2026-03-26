@@ -1,0 +1,8 @@
+[package]
+name = "axon-cache"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+axon-core = { workspace = true }
+tracing   = { workspace = true }

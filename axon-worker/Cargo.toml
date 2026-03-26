@@ -1,0 +1,13 @@
+[package]
+name = "axon-worker"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+axon-core  = { workspace = true }
+axon-cache = { workspace = true }
+rayon      = { workspace = true }
+ndarray    = { workspace = true }
+tokio      = { workspace = true }
+tracing    = { workspace = true }
+num_cpus   = { workspace = true }

@@ -1,0 +1,13 @@
+[server]
+port = 3000
+request_timeout_ms = 5000
+
+[batching]
+max_batch_size = 32
+max_wait_ms = 20
+
+[worker_pool]
+threads = 0  # 0 = num_cpus
+
+[kv_cache]
+capacity_f32_slots = 1048576  # 4MB — small default for dev; prod: 67108864 = 256MB

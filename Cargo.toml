@@ -1,0 +1,46 @@
+[workspace]
+members = [
+    "axon-core",
+    "axon-batch",
+    "axon-worker",
+    "axon-cache",
+    "axon-macros",
+    "axon-server",
+]
+resolver = "2"
+
+[workspace.dependencies]
+axon-core   = { path = "axon-core" }
+axon-batch  = { path = "axon-batch" }
+axon-worker = { path = "axon-worker" }
+axon-cache  = { path = "axon-cache" }
+axon-macros = { path = "axon-macros" }
+
+axum             = { version = "0.7", features = ["macros"] }
+tokio            = { version = "1",   features = ["full"] }
+tower            = { version = "0.4" }
+tower-http       = { version = "0.5", features = ["trace", "cors", "limit", "compression-gzip"] }
+serde            = { version = "1",   features = ["derive"] }
+serde_json       = "1"
+borsh            = { version = "1",   features = ["derive"] }
+bincode          = "1"
+safetensors      = "0.3"
+rayon            = "1"
+ndarray          = "0.15"
+dashmap          = "5"
+tokio-stream     = { version = "0.1", features = ["full"] }
+tracing          = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+thiserror        = "1"
+anyhow           = "1"
+uuid             = { version = "1",   features = ["v4", "serde"] }
+config           = "0.13"
+metrics          = "0.21"
+metrics-exporter-prometheus = "0.12"
+num_cpus         = "1"
+futures          = "0.3"
+syn              = { version = "2",   features = ["full"] }
+quote            = "1"
+proc-macro2      = "1"
+
+# Dev dependencies are declared per-crate, not at workspace level.
