@@ -199,18 +199,6 @@ cargo run -p axon-server
 
 ---
 
-### 7. Solana on-chain inference dispatch
-
-`axon-core` ships `BlockchainInferencePayload`, a borsh-serialized struct that matches what an on-chain Solana program expects. Teams building AI + blockchain apps can hash and dispatch inference requests on-chain using the same type.
-
-```rust
-let payload = BlockchainInferencePayload::from_request(&req);
-let bytes = borsh::to_vec(&payload)?;
-// send `bytes` to a Solana instruction as account data
-```
-
----
-
 ## What axon can and cannot do
 
 ### Can do
@@ -226,7 +214,7 @@ let bytes = borsh::to_vec(&payload)?;
 | Pre-allocated KV cache arena | 64-byte-aligned bump allocator; `unsafe` isolated to one file |
 | Graceful shutdown | Drains in-flight requests on `CTRL-C` |
 | Config via env vars | `AXON__SERVER__PORT=8080` — standard 12-factor app pattern |
-| Four serialization formats | JSON (HTTP), borsh (Solana), bincode (IPC), safetensors (weights) |
+| Two serialization formats | JSON (HTTP), bincode (internal IPC) |
 | Criterion benchmarks | Batch throughput, serialization speed, KV cache perf |
 
 ### Cannot do (current scope)
@@ -415,7 +403,7 @@ AXON__KV_CACHE__CAPACITY_F32_SLOTS=67108864
 
 ```
 axon/
-├── axon-core/      domain types, errors, atomic metrics, 4 serialization formats
+├── axon-core/      domain types, errors, atomic metrics, 2 serialization formats
 ├── axon-batch/     BatchAssembler — deadline-or-size flush, select! + Notify
 ├── axon-worker/    WorkerPool — spawn_blocking → Rayon bridge, ndarray inference engine
 ├── axon-cache/     KvArena — pre-allocated bump allocator (all unsafe isolated here)
@@ -537,7 +525,7 @@ RUST_LOG=axon_server=info,axon_worker=info
 | 007 | SSE + unbounded per-request channel | Unidirectional token push from worker to client; worker progress not gated on client read speed |
 | 008 | KV cache memory arena (`unsafe`) | Eliminates per-allocation overhead; deterministic capacity; all unsafe isolated in one crate |
 | 009 | Three proc macro types | `#[derive]`, attribute, function-like — all three Rust macro forms in one crate |
-| 010 | Four serialization formats | JSON (HTTP API), borsh (Solana on-chain), bincode (internal IPC), safetensors (weight files) |
+| 010 | Two serialization formats | JSON (HTTP API), bincode (internal IPC) |
 | 011 | `thiserror` + `anyhow` split | Library crates use typed errors; application crate uses contextual errors |
 | 012 | `tracing` + Prometheus | Structured span logs correlate with numeric metrics at the same instrumentation point |
 | 013 | Cargo workspace, 5 crates | `axon-cache` owns all `unsafe`; `axon-macros` must be a separate proc-macro crate by Rust rules |
@@ -556,7 +544,7 @@ RUST_LOG=axon_server=info,axon_worker=info
 | `par_iter` CPU parallelism | `axon-worker/src/pool.rs` |
 | `unsafe` bump allocator + `PhantomData` lifetime | `axon-cache/src/arena.rs` |
 | `#[derive(Validated)]` proc macro | `axon-macros/src/lib.rs`, used in `axon-server/src/routes/generate.rs` |
-| Four serialization formats | `axon-core/src/serialization.rs` |
+| Two serialization formats (JSON, bincode) | `axon-core/src/serialization.rs` |
 | Graceful shutdown via `tokio::select!` | `axon-server/src/main.rs` |
 | Criterion benchmarks | `axon-server/benches/` |
 
@@ -593,5 +581,3 @@ These are understood design trade-offs, not unknown bugs:
 **3. KV arena is never reset between batches**
 `engine.rs` / `dispatcher.rs`: `arena.reset()` exists and is safe to call after a batch (all `KvSlot`s are dropped before `compute()` returns), but the dispatch loop never calls it. The bump pointer only grows; after enough requests the arena fills and `compute()` silently falls back to heap allocation. Fix: call `kv_arena.reset()` in `dispatcher.rs` after each batch is processed.
 
-**4. `hash32` in `BlockchainInferencePayload` uses `DefaultHasher`**
-`domain.rs`: Placeholder implementation. For production Solana use, replace with `sha2::Sha256::digest(input)` — borsh serialization is already correct; only the hash function needs to change.

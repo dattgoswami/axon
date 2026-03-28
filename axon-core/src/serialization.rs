@@ -1,13 +1,11 @@
-/// Serialization utilities and codec tests for all four wire formats used by axon.
+/// Serialization utilities and codec tests for the two wire formats used by axon.
 ///
-/// | Format     | Crate        | Boundary                          |
-/// |------------|--------------|-----------------------------------|
-/// | JSON       | serde_json   | HTTP request/response API layer   |
-/// | safetensors| safetensors  | Model weight files (startup read) |
-/// | borsh      | borsh        | Blockchain dispatch payloads      |
-/// | bincode    | bincode      | Internal worker-to-worker IPC     |
+/// | Format  | Crate      | Boundary                        |
+/// |---------|------------|---------------------------------|
+/// | JSON    | serde_json | HTTP request/response API layer |
+/// | bincode | bincode    | Internal worker-to-worker IPC   |
 
-use crate::domain::{BlockchainInferencePayload, InferenceRequest, WorkerMessage};
+use crate::domain::{InferenceRequest, WorkerMessage};
 
 /// Round-trip an `InferenceRequest` through JSON.
 pub fn json_roundtrip(req: &InferenceRequest) -> Result<InferenceRequest, serde_json::Error> {
@@ -23,18 +21,6 @@ pub fn bincode_encode(msg: &WorkerMessage) -> Result<Vec<u8>, bincode::Error> {
 /// Decode a `WorkerMessage` from bincode bytes.
 pub fn bincode_decode(bytes: &[u8]) -> Result<WorkerMessage, bincode::Error> {
     bincode::deserialize(bytes)
-}
-
-/// Encode a `BlockchainInferencePayload` as borsh bytes.
-/// Borsh is deterministic — the same payload always produces the same bytes,
-/// which is required for on-chain hash verification.
-pub fn borsh_encode(payload: &BlockchainInferencePayload) -> std::io::Result<Vec<u8>> {
-    borsh::to_vec(payload)
-}
-
-/// Decode a `BlockchainInferencePayload` from borsh bytes.
-pub fn borsh_decode(bytes: &[u8]) -> std::io::Result<BlockchainInferencePayload> {
-    borsh::from_slice(bytes)
 }
 
 #[cfg(test)]
@@ -80,18 +66,6 @@ mod tests {
         assert_eq!(json, "[512,768]");
         let rt: TokenDimensions = serde_json::from_str(&json).unwrap();
         assert_eq!(rt, dims);
-    }
-
-    #[test]
-    fn borsh_roundtrip_is_deterministic() {
-        let req = sample_request();
-        let payload = BlockchainInferencePayload::from_request(&req);
-        let bytes1 = borsh_encode(&payload).unwrap();
-        let bytes2 = borsh_encode(&payload).unwrap();
-        assert_eq!(bytes1, bytes2, "borsh must be deterministic");
-        let rt = borsh_decode(&bytes1).unwrap();
-        assert_eq!(rt.max_tokens, payload.max_tokens);
-        assert_eq!(rt.request_id, payload.request_id);
     }
 
     #[test]

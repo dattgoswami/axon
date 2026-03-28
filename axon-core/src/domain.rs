@@ -24,18 +24,6 @@ impl<'de> Deserialize<'de> for ModelId {
     }
 }
 
-impl borsh::BorshSerialize for ModelId {
-    fn serialize<W: borsh::io::Write>(&self, writer: &mut W) -> borsh::io::Result<()> {
-        borsh::BorshSerialize::serialize(&self.0, writer)
-    }
-}
-
-impl borsh::BorshDeserialize for ModelId {
-    fn deserialize_reader<R: borsh::io::Read>(reader: &mut R) -> borsh::io::Result<Self> {
-        let s = String::deserialize_reader(reader)?;
-        Ok(ModelId(s))
-    }
-}
 
 /// A request sent to the inference engine.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,50 +98,6 @@ impl<'de> serde::de::Visitor<'de> for TokenDimensionsVisitor {
 impl<'de> Deserialize<'de> for TokenDimensions {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_seq(TokenDimensionsVisitor)
-    }
-}
-
-/// Payload for Solana agent dispatch — borsh-serialized for on-chain compatibility.
-/// Must use fixed-size fields only (no HashMap or variable-length types as keys).
-#[derive(Debug, Clone, borsh::BorshSerialize, borsh::BorshDeserialize)]
-pub struct BlockchainInferencePayload {
-    /// UUID encoded as 16 fixed bytes.
-    pub request_id: [u8; 16],
-    /// keccak256 of the model_id string (placeholder: sha256 in std).
-    pub model_id_hash: [u8; 32],
-    /// keccak256 of the prompt string.
-    pub input_hash: [u8; 32],
-    pub max_tokens: u32,
-}
-
-impl BlockchainInferencePayload {
-    /// Construct from an `InferenceRequest` using SHA-256 as the hash function.
-    pub fn from_request(req: &InferenceRequest) -> Self {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-
-        // Produce deterministic 32-byte arrays via a simple XOF-like construction.
-        // Production use: replace with sha2::Sha256.
-        fn hash32(input: &str) -> [u8; 32] {
-            let mut out = [0u8; 32];
-            for (i, chunk) in input.as_bytes().chunks(8).enumerate().take(4) {
-                let mut h = DefaultHasher::new();
-                input.hash(&mut h);
-                (i as u64).hash(&mut h);
-                let v = h.finish().to_le_bytes();
-                let offset = i * 8;
-                let len = chunk.len().min(8);
-                out[offset..offset + len].copy_from_slice(&v[..len]);
-            }
-            out
-        }
-
-        BlockchainInferencePayload {
-            request_id: *req.id.as_bytes(),
-            model_id_hash: hash32(&req.model_id.0),
-            input_hash: hash32(&req.prompt),
-            max_tokens: req.max_tokens,
-        }
     }
 }
 

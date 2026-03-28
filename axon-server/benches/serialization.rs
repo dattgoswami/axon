@@ -1,7 +1,5 @@
-use axon_core::domain::{
-    BlockchainInferencePayload, InferenceRequest, ModelId, WorkerMessage,
-};
-use axon_core::serialization::{bincode_decode, bincode_encode, borsh_decode, borsh_encode};
+use axon_core::domain::{InferenceRequest, ModelId, WorkerMessage};
+use axon_core::serialization::{bincode_decode, bincode_encode};
 use criterion::{criterion_group, criterion_main, Criterion};
 use uuid::Uuid;
 
@@ -36,16 +34,6 @@ fn bench_serialization(c: &mut Criterion) {
     let bin_bytes = bincode_encode(&msg).unwrap();
     c.bench_function("bincode_decode", |b| {
         b.iter(|| bincode_decode(&bin_bytes).unwrap())
-    });
-
-    let payload = BlockchainInferencePayload::from_request(&req);
-    c.bench_function("borsh_encode", |b| {
-        b.iter(|| borsh_encode(&payload).unwrap())
-    });
-
-    let borsh_bytes = borsh_encode(&payload).unwrap();
-    c.bench_function("borsh_decode", |b| {
-        b.iter(|| borsh_decode(&borsh_bytes).unwrap())
     });
 }
 
