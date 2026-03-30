@@ -20,9 +20,18 @@ async fn spawn_test_server() -> (String, tokio::task::JoinHandle<()>) {
         dim: 32,
         simulated_latency_ms: 0,
         max_rps: 0,
+        ..Default::default()
     };
+    #[cfg(feature = "kv-quant")]
+    let quant_arena = std::sync::Arc::new(axon_quant::arena::QuantizedKvArena::new(1 << 20));
+
+    #[cfg(not(feature = "kv-quant"))]
     let worker_pool = Arc::new(
         WorkerPool::new(vec![default_model.clone()], kv_arena.clone()).unwrap(),
+    );
+    #[cfg(feature = "kv-quant")]
+    let worker_pool = Arc::new(
+        WorkerPool::new(vec![default_model.clone()], kv_arena.clone(), quant_arena.clone()).unwrap(),
     );
 
     let (dispatch_tx, dispatch_rx) = mpsc::channel(256);
@@ -40,7 +49,10 @@ async fn spawn_test_server() -> (String, tokio::task::JoinHandle<()>) {
     });
 
     let config = AppConfig::default();
-    let state = Arc::new(AppState::new(config, assembler, kv_arena));
+    #[cfg(not(feature = "kv-quant"))]
+    let state = Arc::new(AppState::new(config, assembler, kv_arena, worker_pool.clone()));
+    #[cfg(feature = "kv-quant")]
+    let state = Arc::new(AppState::new(config, assembler, kv_arena, quant_arena, worker_pool.clone()));
     {
         let mut registry = state.model_registry.write().await;
         registry.insert(default_model.id.clone(), default_model);
@@ -155,6 +167,7 @@ async fn test_load_model_and_list() {
             dim: 16,
             simulated_latency_ms: 0,
             max_rps: 0,
+            ..Default::default()
         })
         .send()
         .await

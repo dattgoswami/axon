@@ -44,6 +44,20 @@ async fn main() -> anyhow::Result<()> {
     let kv_arena = Arc::new(KvArena::new(app_config.kv_cache.capacity_f32_slots));
     info!(capacity = app_config.kv_cache.capacity_f32_slots, "KV cache arena allocated");
 
+    // ── Quantized KV Cache Arena (feature = kv-quant) ────────────────────────
+    #[cfg(feature = "kv-quant")]
+    let quant_arena = {
+        let cap = if app_config.kv_cache.quant_capacity_bytes == 0 {
+            // Same byte budget as f32 arena: stores ~7× more tokens at 3.5-bit.
+            app_config.kv_cache.capacity_f32_slots * std::mem::size_of::<f32>()
+        } else {
+            app_config.kv_cache.quant_capacity_bytes
+        };
+        let arena = Arc::new(axon_quant::arena::QuantizedKvArena::new(cap));
+        info!(capacity_bytes = cap, "quantized KV cache arena allocated");
+        arena
+    };
+
     // ── Worker Pool ──────────────────────────────────────────────────────────
     if std::env::var("HF_TOKEN").is_err() {
         tracing::warn!(
@@ -64,8 +78,14 @@ async fn main() -> anyhow::Result<()> {
         app_config.models.clone()
     };
 
+    #[cfg(not(feature = "kv-quant"))]
     let worker_pool = Arc::new(
         WorkerPool::new(model_configs.clone(), kv_arena.clone())
+            .expect("failed to build worker pool"),
+    );
+    #[cfg(feature = "kv-quant")]
+    let worker_pool = Arc::new(
+        WorkerPool::new(model_configs.clone(), kv_arena.clone(), quant_arena.clone())
             .expect("failed to build worker pool"),
     );
 
@@ -93,10 +113,19 @@ async fn main() -> anyhow::Result<()> {
     });
 
     // ── App State ────────────────────────────────────────────────────────────
+    #[cfg(not(feature = "kv-quant"))]
     let state = Arc::new(AppState::new(
         app_config.clone(),
         assembler,
         kv_arena,
+        worker_pool.clone(),
+    ));
+    #[cfg(feature = "kv-quant")]
+    let state = Arc::new(AppState::new(
+        app_config.clone(),
+        assembler,
+        kv_arena,
+        quant_arena,
         worker_pool.clone(),
     ));
 

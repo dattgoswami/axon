@@ -3,7 +3,13 @@ name = "axon-worker"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+# Enable TurboQuant KV cache quantization.
+# Usage: cargo build --features kv-quant
+kv-quant = ["dep:axon-quant"]
+
 [dependencies]
+axon-quant = { workspace = true, optional = true }
 axon-core           = { workspace = true }
 axon-cache          = { workspace = true }
 rayon               = { workspace = true }

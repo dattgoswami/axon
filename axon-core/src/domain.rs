@@ -49,6 +49,51 @@ pub struct InferenceResponse {
     pub latency_ms: u64,
 }
 
+/// KV cache quantization method for a model.
+///
+/// `None`           — no quantization (default, identical to current behaviour).
+/// `TurboQuantMse`  — MSE-optimal; 7-9× compression, ~zero quality loss at b=4.
+/// `TurboQuantProd` — Inner-product-optimal (unbiased attention); 2.8× compression.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum KvQuantMethod {
+    #[default]
+    None,
+    TurboQuantMse,
+    TurboQuantProd,
+}
+
+/// Per-model KV cache quantization configuration.
+///
+/// All fields have serde defaults so existing configs load without changes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KvQuantConfig {
+    /// Quantization method. Default: `None` (no quantization).
+    #[serde(default)]
+    pub method: KvQuantMethod,
+    /// Bit width: 1..=4. Default 4.
+    /// Set config_bits=4 to enable 3.5-bit alternating (matches paper's
+    /// quality-neutral result). Set 3 for fixed 3-bit, etc.
+    #[serde(default = "default_quant_bits")]
+    pub bits: u8,
+    /// Seed for rotation matrix generation. Same seed → same matrix across restarts.
+    #[serde(default = "default_quant_seed")]
+    pub rotation_seed: u64,
+}
+
+fn default_quant_bits() -> u8 { 4 }
+fn default_quant_seed() -> u64 { 0xDEAD_BEEF_CAFE_BABE }
+
+impl Default for KvQuantConfig {
+    fn default() -> Self {
+        KvQuantConfig {
+            method: KvQuantMethod::None,
+            bits: default_quant_bits(),
+            rotation_seed: default_quant_seed(),
+        }
+    }
+}
+
 /// Configuration for a model loaded into the registry.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ModelConfig {
@@ -78,6 +123,12 @@ pub struct ModelConfig {
     /// Defaults to "metal" on macOS, "cpu" elsewhere.
     #[serde(default = "default_device")]
     pub device: String,
+
+    // ── KV cache quantization ────────────────────────────────────────────────
+    /// TurboQuant configuration. Default: no quantization.
+    /// Only active when compiled with `--features kv-quant`.
+    #[serde(default)]
+    pub kv_quant: KvQuantConfig,
 }
 
 fn default_revision() -> String { "main".to_string() }

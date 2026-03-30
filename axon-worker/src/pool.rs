@@ -12,6 +12,9 @@ use axon_core::{
     domain::{InferenceRequest, InferenceResponse, ModelConfig, ModelId},
     error::InferenceError,
 };
+
+#[cfg(feature = "kv-quant")]
+use axon_quant::arena::QuantizedKvArena;
 use rayon::ThreadPool;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -28,7 +31,39 @@ impl WorkerPool {
     /// Build a new pool from the given model configs.
     ///
     /// Rayon thread pool is sized to `num_cpus` by default.
+    #[cfg(not(feature = "kv-quant"))]
     pub fn new(configs: Vec<ModelConfig>, kv_arena: Arc<KvArena>) -> Result<Self, InferenceError> {
+        Self::build(configs, kv_arena)
+    }
+
+    #[cfg(feature = "kv-quant")]
+    pub fn new(
+        configs: Vec<ModelConfig>,
+        kv_arena: Arc<KvArena>,
+        quant_arena: Arc<QuantizedKvArena>,
+    ) -> Result<Self, InferenceError> {
+        let engines: HashMap<ModelId, InferenceEngine> = configs
+            .into_iter()
+            .map(|cfg| {
+                let id = cfg.id.clone();
+                let engine = InferenceEngine::new(cfg, kv_arena.clone(), quant_arena.clone());
+                (id, engine)
+            })
+            .collect();
+        let num_threads = num_cpus::get();
+        let rayon_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(num_threads)
+            .thread_name(|i| format!("axon-worker-{i}"))
+            .build()
+            .map_err(|e| InferenceError::Validation(format!("failed to build rayon pool: {e}")))?;
+        Ok(WorkerPool {
+            engines: Arc::new(std::sync::RwLock::new(engines)),
+            rayon_pool: Arc::new(rayon_pool),
+        })
+    }
+
+    #[cfg(not(feature = "kv-quant"))]
+    fn build(configs: Vec<ModelConfig>, kv_arena: Arc<KvArena>) -> Result<Self, InferenceError> {
         let num_threads = num_cpus::get();
         let rayon_pool = rayon::ThreadPoolBuilder::new()
             .num_threads(num_threads)
@@ -54,9 +89,22 @@ impl WorkerPool {
     }
 
     /// Load an additional model at runtime (called from POST /v1/models/load).
+    #[cfg(not(feature = "kv-quant"))]
     pub fn add_engine(&self, config: ModelConfig, kv_arena: Arc<KvArena>) {
         let id = config.id.clone();
         let engine = InferenceEngine::new(config, kv_arena);
+        self.engines.write().unwrap().insert(id, engine);
+    }
+
+    #[cfg(feature = "kv-quant")]
+    pub fn add_engine(
+        &self,
+        config: ModelConfig,
+        kv_arena: Arc<KvArena>,
+        quant_arena: Arc<QuantizedKvArena>,
+    ) {
+        let id = config.id.clone();
+        let engine = InferenceEngine::new(config, kv_arena, quant_arena);
         self.engines.write().unwrap().insert(id, engine);
     }
 

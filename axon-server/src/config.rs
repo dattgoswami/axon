@@ -40,13 +40,35 @@ impl Default for WorkerPoolConfig {
 pub struct KvCacheConfig {
     /// Total f32 slots — 67_108_864 = 256 MB
     pub capacity_f32_slots: usize,
+    /// Quantized arena capacity in bytes (0 = auto: same byte budget as f32 arena).
+    /// Only used when compiled with `--features kv-quant`.
+    #[serde(default)]
+    pub quant_capacity_bytes: usize,
 }
 
 impl Default for KvCacheConfig {
     fn default() -> Self {
-        KvCacheConfig { capacity_f32_slots: 1 << 26 } // 256MB
+        KvCacheConfig {
+            capacity_f32_slots: 1 << 26, // 256 MB
+            quant_capacity_bytes: 0,
+        }
     }
 }
+
+/// Global KV quantization defaults.
+/// Per-model overrides go in `[[models]]` → `[kv_quant]`.
+/// Only active when compiled with `--features kv-quant`.
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct KvQuantizationConfig {
+    /// Enable TurboQuant globally (default: false — no quantization).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Default bit width for models that don't set kv_quant.bits explicitly.
+    #[serde(default = "default_global_bits")]
+    pub bits: u8,
+}
+
+fn default_global_bits() -> u8 { 4 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct AppConfig {
@@ -58,6 +80,9 @@ pub struct AppConfig {
     pub worker_pool: WorkerPoolConfig,
     #[serde(default)]
     pub kv_cache: KvCacheConfig,
+    /// Global quantization config. Only active with `--features kv-quant`.
+    #[serde(default)]
+    pub kv_quantization: KvQuantizationConfig,
     /// Pre-loaded models declared in config/default.toml `[[models]]` sections.
     /// Empty = engine autodiscovers an open model, then falls back to simulation.
     #[serde(default)]

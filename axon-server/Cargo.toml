@@ -3,6 +3,11 @@ name = "axon-server"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+# Enable TurboQuant KV cache quantization (propagates to axon-worker).
+# Usage: cargo build --features kv-quant
+kv-quant = ["axon-worker/kv-quant", "dep:axon-quant"]
+
 [lib]
 name = "axon_server"
 path = "src/lib.rs"
@@ -29,6 +34,7 @@ axon-batch  = { workspace = true }
 axon-worker = { workspace = true }
 axon-cache  = { workspace = true }
 axon-macros = { workspace = true }
+axon-quant  = { workspace = true, optional = true }
 
 axum                        = { workspace = true }
 tokio                       = { workspace = true }

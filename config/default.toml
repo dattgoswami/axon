@@ -11,6 +11,21 @@ threads = 0  # 0 = num_cpus
 
 [kv_cache]
 capacity_f32_slots = 1048576  # 4 MB — small default for dev; prod: 67108864 = 256 MB
+# quant_capacity_bytes = 0    # 0 = auto (same byte budget as f32 arena)
+
+# ── KV cache quantization (requires --features kv-quant at compile time) ─────
+#
+# [kv_quantization]
+# enabled = false   # flip to true to activate TurboQuant globally
+# bits    = 4       # 4 = quality parity (~0 loss); 3 = aggressive 9x compression
+#                   # Note: bits=4 enables the paper's 3.5-bit alternating strategy
+#                   # (alternates 3-bit and 4-bit per vector) = quality neutral at 8x
+#
+# Per-model override inside a [[models]] block:
+# [models.kv_quant]
+# method = "turbo_quant_mse"    # or "turbo_quant_prod" for unbiased attention scores
+# bits   = 4
+# rotation_seed = 12345678
 
 # ── Model configuration ──────────────────────────────────────────────────────
 #

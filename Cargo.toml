@@ -6,6 +6,7 @@ members = [
     "axon-cache",
     "axon-macros",
     "axon-server",
+    "axon-quant",
 ]
 resolver = "2"
 
@@ -15,6 +16,7 @@ axon-batch  = { path = "axon-batch" }
 axon-worker = { path = "axon-worker" }
 axon-cache  = { path = "axon-cache" }
 axon-macros = { path = "axon-macros" }
+axon-quant  = { path = "axon-quant" }
 
 axum             = { version = "0.7", features = ["macros"] }
 tokio            = { version = "1",   features = ["full"] }

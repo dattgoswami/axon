@@ -38,9 +38,14 @@ pub struct AppState {
     /// Worker pool — exposed so `POST /v1/models/load` can create a real engine
     /// at runtime rather than just updating the config registry.
     pub worker_pool: Arc<WorkerPool>,
+
+    /// Quantized KV cache arena (only present when compiled with --features kv-quant).
+    #[cfg(feature = "kv-quant")]
+    pub quant_arena: Arc<axon_quant::arena::QuantizedKvArena>,
 }
 
 impl AppState {
+    #[cfg(not(feature = "kv-quant"))]
     pub fn new(
         config: AppConfig,
         assembler: Arc<BatchAssembler>,
@@ -52,6 +57,26 @@ impl AppState {
             assembler,
             metrics: Arc::new(MetricsStore::default()),
             kv_arena,
+            rate_counters: Arc::new(DashMap::new()),
+            config,
+            worker_pool,
+        }
+    }
+
+    #[cfg(feature = "kv-quant")]
+    pub fn new(
+        config: AppConfig,
+        assembler: Arc<BatchAssembler>,
+        kv_arena: Arc<KvArena>,
+        quant_arena: Arc<axon_quant::arena::QuantizedKvArena>,
+        worker_pool: Arc<WorkerPool>,
+    ) -> Self {
+        AppState {
+            model_registry: Arc::new(RwLock::new(HashMap::new())),
+            assembler,
+            metrics: Arc::new(MetricsStore::default()),
+            kv_arena,
+            quant_arena,
             rate_counters: Arc::new(DashMap::new()),
             config,
             worker_pool,

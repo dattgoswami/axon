@@ -33,8 +33,13 @@ pub async fn load_model(
     // spawn_blocking keeps model loading off the Tokio async thread pool.
     let pool = state.worker_pool.clone();
     let arena = state.kv_arena.clone();
+    #[cfg(feature = "kv-quant")]
+    let quant_arena = state.quant_arena.clone();
     tokio::task::spawn_blocking(move || {
+        #[cfg(not(feature = "kv-quant"))]
         pool.add_engine(config, arena);
+        #[cfg(feature = "kv-quant")]
+        pool.add_engine(config, arena, quant_arena);
     });
 
     // Initialise per-model rate counter.
