@@ -45,14 +45,27 @@ async fn main() -> anyhow::Result<()> {
     info!(capacity = app_config.kv_cache.capacity_f32_slots, "KV cache arena allocated");
 
     // ── Worker Pool ──────────────────────────────────────────────────────────
-    let default_model = ModelConfig {
-        id: axon_core::domain::ModelId("gpt-mini".into()),
-        dim: 64,
-        simulated_latency_ms: 0,
-        max_rps: 0,
+    if std::env::var("HF_TOKEN").is_err() {
+        tracing::warn!(
+            "HF_TOKEN not set — gated models (Llama 2/3/3.2) will fail; \
+             open models autodiscovered automatically"
+        );
+    }
+
+    // Use models declared in config/default.toml [[models]] if present;
+    // otherwise add a single default entry that triggers Tier 2/3 autodiscovery.
+    let model_configs: Vec<ModelConfig> = if app_config.models.is_empty() {
+        vec![ModelConfig {
+            id: axon_core::domain::ModelId("default".into()),
+            dim: 64,
+            ..Default::default()
+        }]
+    } else {
+        app_config.models.clone()
     };
+
     let worker_pool = Arc::new(
-        WorkerPool::new(vec![default_model.clone()], kv_arena.clone())
+        WorkerPool::new(model_configs.clone(), kv_arena.clone())
             .expect("failed to build worker pool"),
     );
 
@@ -80,12 +93,19 @@ async fn main() -> anyhow::Result<()> {
     });
 
     // ── App State ────────────────────────────────────────────────────────────
-    let state = Arc::new(AppState::new(app_config.clone(), assembler, kv_arena));
+    let state = Arc::new(AppState::new(
+        app_config.clone(),
+        assembler,
+        kv_arena,
+        worker_pool.clone(),
+    ));
 
-    // Register the pre-loaded default model.
+    // Register all pre-loaded models in the registry so routes can discover them.
     {
         let mut registry = state.model_registry.write().await;
-        registry.insert(default_model.id.clone(), default_model);
+        for cfg in &model_configs {
+            registry.insert(cfg.id.clone(), cfg.clone());
+        }
     }
 
     // ── Router ───────────────────────────────────────────────────────────────

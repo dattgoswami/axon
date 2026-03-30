@@ -2,3 +2,5 @@
 **/*.rs.bk
 .env
 .claude/
+
+turbo-quant-optimize-inference-server/

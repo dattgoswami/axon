@@ -1,13 +1,86 @@
 [server]
 port = 3000
-request_timeout_ms = 5000
+request_timeout_ms = 30000   # raised from 5000 — real inference can take 10-20 s per request
 
 [batching]
-max_batch_size = 32
-max_wait_ms = 20
+max_batch_size = 4            # lowered from 32 — real models are compute-bound
+max_wait_ms = 5
 
 [worker_pool]
 threads = 0  # 0 = num_cpus
 
 [kv_cache]
-capacity_f32_slots = 1048576  # 4MB — small default for dev; prod: 67108864 = 256MB
+capacity_f32_slots = 1048576  # 4 MB — small default for dev; prod: 67108864 = 256 MB
+
+# ── Model configuration ──────────────────────────────────────────────────────
+#
+# Leave [[models]] absent (or keep all entries commented out) and the engine
+# will automatically try open models in size order:
+#   1. HuggingFaceTB/SmolLM2-1.7B-Instruct  (no token, ~3.4 GB, Llama arch)
+#   2. mistralai/Mistral-7B-Instruct-v0.3    (no token, ~14 GB, Llama arch)
+# If all downloads fail (no network, no GPU), it silently falls back to the
+# original ndarray simulation — the server always starts.
+#
+# ── Open models (no HF_TOKEN required) ───────────────────────────────────────
+#
+# [[models]]
+# id      = "smollm2"
+# hf_repo = "HuggingFaceTB/SmolLM2-1.7B-Instruct"   # Apache 2.0, ~3.4 GB
+# revision = "main"
+# dtype   = "f16"
+# device  = "metal"    # or "cpu" on non-Apple machines
+# dim     = 2048       # hidden_size (kept for compat, unused by real engine)
+# simulated_latency_ms = 0
+# max_rps = 0
+#
+# [[models]]
+# id      = "phi3"
+# hf_repo = "microsoft/Phi-3-mini-4k-instruct"       # MIT, ~7.6 GB
+# revision = "main"
+# dtype   = "f16"
+# device  = "metal"
+# dim     = 3072
+# simulated_latency_ms = 0
+# max_rps = 0
+#
+# [[models]]
+# id      = "mistral-7b"
+# hf_repo = "mistralai/Mistral-7B-Instruct-v0.3"     # Apache 2.0, ~14 GB
+# revision = "main"
+# dtype   = "f16"
+# device  = "metal"
+# dim     = 4096
+# simulated_latency_ms = 0
+# max_rps = 0
+#
+# ── Gated models (export HF_TOKEN=hf_xxx before cargo run) ───────────────────
+#
+# [[models]]
+# id      = "llama3-3b"
+# hf_repo = "meta-llama/Llama-3.2-3B-Instruct"       # Meta EULA, ~6 GB
+# revision = "main"
+# dtype   = "f16"
+# device  = "metal"
+# dim     = 3072
+# simulated_latency_ms = 0
+# max_rps = 0
+#
+# [[models]]
+# id      = "llama2-7b"
+# hf_repo = "meta-llama/Llama-2-7b-chat-hf"          # Meta EULA, ~14 GB, ~30 tok/s
+# revision = "main"
+# dtype   = "f16"
+# device  = "metal"
+# dim     = 4096
+# simulated_latency_ms = 0
+# max_rps = 0
+#
+# [[models]]
+# id      = "llama3-8b"
+# hf_repo = "meta-llama/Meta-Llama-3-8B-Instruct"    # Meta EULA, ~16 GB, ~25 tok/s
+# revision = "main"
+# dtype   = "f16"
+# device  = "metal"
+# dim     = 4096
+# simulated_latency_ms = 0
+# max_rps = 0

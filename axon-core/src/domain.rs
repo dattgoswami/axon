@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Newtype for model identifiers. Serializes as a plain string.
-#[derive(Debug, Clone, Hash, Eq, PartialEq)]
+#[derive(Debug, Clone, Hash, Eq, PartialEq, Default)]
 pub struct ModelId(pub String);
 
 impl std::fmt::Display for ModelId {
@@ -50,15 +50,43 @@ pub struct InferenceResponse {
 }
 
 /// Configuration for a model loaded into the registry.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ModelConfig {
     pub id: ModelId,
-    /// Hidden dimension — controls compute cost (work ∝ dim²).
+    /// Hidden dimension — controls compute cost in simulation (work ∝ dim²).
+    #[serde(default)]
     pub dim: usize,
-    /// Extra artificial delay per batch (for latency simulation).
+    /// Extra artificial delay per batch (simulation only; set 0 for real models).
+    #[serde(default)]
     pub simulated_latency_ms: u64,
     /// Maximum requests per second for this model (0 = unlimited).
+    #[serde(default)]
     pub max_rps: u64,
+
+    // ── Candle / HuggingFace fields ──────────────────────────────────────────
+    /// HuggingFace repo, e.g. "HuggingFaceTB/SmolLM2-1.7B-Instruct".
+    /// Empty string = autodiscover an open model, then fall back to simulation.
+    #[serde(default)]
+    pub hf_repo: String,
+    /// Git revision / tag. Defaults to "main".
+    #[serde(default = "default_revision")]
+    pub revision: String,
+    /// Weight dtype: "f16", "bf16", "f32". Defaults to "f16".
+    #[serde(default = "default_dtype")]
+    pub dtype: String,
+    /// Compute device: "metal" (Apple Silicon), "cpu", "cuda:N".
+    /// Defaults to "metal" on macOS, "cpu" elsewhere.
+    #[serde(default = "default_device")]
+    pub device: String,
+}
+
+fn default_revision() -> String { "main".to_string() }
+fn default_dtype() -> String { "f16".to_string() }
+fn default_device() -> String {
+    #[cfg(target_os = "macos")]
+    { "metal".to_string() }
+    #[cfg(not(target_os = "macos"))]
+    { "cpu".to_string() }
 }
 
 /// Newtype for (rows, cols) token dimensions. Serializes as `[rows, cols]`.

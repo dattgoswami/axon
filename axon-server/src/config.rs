@@ -58,6 +58,10 @@ pub struct AppConfig {
     pub worker_pool: WorkerPoolConfig,
     #[serde(default)]
     pub kv_cache: KvCacheConfig,
+    /// Pre-loaded models declared in config/default.toml `[[models]]` sections.
+    /// Empty = engine autodiscovers an open model, then falls back to simulation.
+    #[serde(default)]
+    pub models: Vec<axon_core::domain::ModelConfig>,
 }
 
 impl AppConfig {

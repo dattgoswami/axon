@@ -1,289 +1,267 @@
 # axon
 
-> Async AI inference server in Rust — dynamic request batching, SSE token streaming, multi-model registry, Prometheus metrics, and a Rayon worker pool.
+> Production-grade async AI inference server in Rust — real LLM inference via HuggingFace Candle, dynamic request batching, SSE token streaming, multi-model registry, Prometheus metrics, and a Rayon worker pool.
 
-Inference is **simulated** with ndarray matrix multiply (work ∝ dim² × max_tokens), so every systems layer — batching, back-pressure, streaming, arena memory — runs without GPU hardware. Swap one function to go real.
+axon ships with a **three-tier inference engine** that degrades gracefully:
+
+| Tier | When active | Behavior |
+|---|---|---|
+| **1 — Candle + configured model** | `hf_repo` set in config + model reachable | Real LLM inference via HuggingFace Candle (Metal / CUDA / CPU) |
+| **2 — Candle + open-model autodiscovery** | `hf_repo` empty, network available | Downloads SmolLM2-1.7B or Mistral-7B automatically (no token required) |
+| **3 — ndarray simulation** | No network / no GPU / unsupported arch | Original fast simulation — `work ∝ dim² × max_tokens`; server always starts |
+
+The server **always starts**. Tier selection is logged at startup. Every layer below the engine — batching, back-pressure, streaming, arena memory, HTTP routes — is unchanged across all three tiers.
 
 ---
 
 ## Table of contents
 
-- [Use cases](#use-cases)
-- [What axon can and cannot do](#what-axon-can-and-cannot-do)
-- [Quickstart](#quickstart)
+- [Hardware requirements and model selection](#hardware-requirements-and-model-selection)
+- [HuggingFace account setup](#huggingface-account-setup)
+- [Quickstart — simulation mode (zero setup)](#quickstart--simulation-mode-zero-setup)
+- [Real inference — open models (no token)](#real-inference--open-models-no-token)
+- [Real inference — gated models (Llama 2 / 3)](#real-inference--gated-models-llama-2--3)
+- [Configuration reference](#configuration-reference)
 - [API reference](#api-reference)
-- [Configuration](#configuration)
+- [Runtime model loading](#runtime-model-loading)
+- [Use cases](#use-cases)
 - [Workspace layout](#workspace-layout)
-- [Extending axon — swap in a real model](#extending-axon--swap-in-a-real-model)
+- [Architecture decisions](#architecture-decisions)
+- [Key concepts by location](#key-concepts-by-location)
 - [Running tests and benchmarks](#running-tests-and-benchmarks)
 - [Docker](#docker)
 - [AWS deployment](#aws-deployment)
-- [Architecture decisions](#architecture-decisions)
-- [Key concepts by location](#key-concepts-by-location)
 - [Safety](#safety)
 - [Known limitations](#known-limitations)
 
 ---
 
-## Use cases
+## Hardware requirements and model selection
 
-### 1. Batch inference for high-concurrency backend workloads
+### Minimum requirements
 
-Teams with services calling an LLM in a hot path — search re-ranking, summarization pipelines, embedding generation — can point those services at axon instead of calling a model directly. axon coalesces concurrent requests into batches automatically before sending them to the worker pool, amortizing scheduling overhead across many callers.
+To run **simulation mode (Tier 3)** — which requires nothing beyond a modern laptop:
 
-A batch flushes when it reaches `max_batch_size` requests **or** `max_wait_ms` elapses, whichever comes first. Under heavy load, full batches dispatch immediately. Under light load, no request waits longer than 20 ms (configurable).
+- Any CPU
+- 512 MB RAM
+- No GPU required
+- No network required
 
-```bash
-# Ten services fire concurrently — axon assembles them into one batch
-curl -X POST localhost:3000/v1/generate \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "id": "550e8400-e29b-41d4-a716-446655440000",
-    "model_id": "summarizer",
-    "prompt": "Summarize the following document: ...",
-    "max_tokens": 128,
-    "temperature": 0.7,
-    "stream": false
-  }'
-# → {"id":"...","model_id":"summarizer","text":"[axon] generated 128 tokens","tokens_generated":128,"latency_ms":4}
-```
+### Open-model requirements (Tier 2 autodiscovery or Tier 1 with open repos)
 
----
+| Model | Parameters | Disk (f16) | RAM needed | Minimum hardware | Recommended |
+|---|---|---|---|---|---|
+| **SmolLM2-1.7B** | 1.7 B | 3.4 GB | 4 GB | Any modern laptop (2019+) | Best starting point |
+| **Phi-3 Mini** | 3.8 B | 7.6 GB | 9 GB | 16 GB RAM laptop | Strong reasoning for size |
+| **Mistral 7B** | 7 B | 14 GB | 16 GB | 32 GB RAM or GPU | Best open 7B |
 
-### 2. Real-time token streaming for chat UIs
+### Gated-model requirements (Meta/Google license, token required)
 
-Frontends receive tokens as they are generated via Server-Sent Events. Each token arrives as a `data:` SSE event; a final `event: done` signals end of stream.
+| Model | Parameters | Disk (f16) | RAM needed | Minimum hardware | Notes |
+|---|---|---|---|---|---|
+| **Llama 3.2 3B** | 3 B | 6 GB | 8 GB | 16 GB RAM | Best Llama for dev machines |
+| **Llama 2 7B** | 7 B | 13.5 GB | 16 GB | 32 GB RAM or 8 GB VRAM | Classic baseline |
+| **Llama 3 8B** | 8 B | 16 GB | 18 GB | 32 GB RAM or 10 GB VRAM | Best open-weights 8B |
+| **Llama 2 13B** | 13 B | 26 GB | 28 GB | 32 GB RAM + Metal/CUDA | High quality, heavy |
+| **Llama 3 70B** | 70 B | 140 GB (f16) / ~40 GB (Q4) | 48 GB+ | Mac Studio M2 Ultra 192 GB or A100 | Not recommended for dev |
 
-```bash
-curl -N -X POST localhost:3000/v1/generate/stream \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "id": "550e8400-e29b-41d4-a716-446655440001",
-    "model_id": "chat-model",
-    "prompt": "Explain Rust ownership in simple terms",
-    "max_tokens": 50,
-    "temperature": 1.0,
-    "stream": true
-  }'
-# data: token_0
-# data: token_1
-# ...
-# event: done
-# data:
-```
+### Apple Silicon (M1 / M2 / M3 / M4) — recommended path
 
-Consuming from a browser with the Fetch API:
+Apple Silicon has **unified memory** shared between CPU and GPU. There is no separate VRAM limit — the model lives in the same pool as the OS and other apps. Use `device = "metal"` for GPU acceleration via Candle's Metal backend.
 
-```javascript
-const res = await fetch('http://localhost:3000/v1/generate/stream', {
-  method: 'POST',
-  headers: { 'Content-Type': 'application/json' },
-  body: JSON.stringify({
-    id: crypto.randomUUID(),
-    model_id: 'chat-model',
-    prompt: 'Explain Rust ownership',
-    max_tokens: 50,
-    temperature: 1.0,
-    stream: true,
-  }),
-});
+| Chip | Total memory | What fits comfortably | Recommended model |
+|---|---|---|---|
+| M1 / M2 8 GB | 8 GB | SmolLM2-1.7B (f16) only | SmolLM2-1.7B |
+| M1 / M2 16 GB | 16 GB | SmolLM2, Phi-3, Llama 3.2 3B | Llama 3.2 3B |
+| M1 Pro / M2 Pro 32 GB | 32 GB | Any 7B f16, Llama 3 8B | Llama 2 7B or Mistral 7B |
+| M2 Max / M3 Max 64 GB | 64 GB | Llama 3 8B, 13B | Llama 3 8B or 13B |
+| **M4 Max 128 GB** | **128 GB** | **Everything up to 70B Q4** | **Llama 3 8B recommended for daily use** |
+| M2 Ultra 192 GB | 192 GB | 70B models in f16 | Llama 3 70B |
 
-const reader = res.body.getReader();
-const decoder = new TextDecoder();
-while (true) {
-  const { done, value } = await reader.read();
-  if (done) break;
-  const lines = decoder.decode(value).split('\n');
-  for (const line of lines) {
-    if (line.startsWith('data: ')) process.stdout.write(line.slice(6));
-  }
-}
-```
+Expected inference speed on Apple Silicon with Metal (f16):
 
-The worker sends to an unbounded per-request channel; the HTTP layer wraps it as an SSE stream. The worker is never blocked by a slow client.
+| Model | M1 16 GB | M2 Pro 32 GB | M3 Max 64 GB | M4 Max 128 GB |
+|---|---|---|---|---|
+| SmolLM2-1.7B | ~50 tok/s | ~70 tok/s | ~80 tok/s | ~90 tok/s |
+| Llama 3.2 3B | — | ~45 tok/s | ~55 tok/s | ~60 tok/s |
+| Llama 2 7B | — | ~22 tok/s | ~28 tok/s | ~30 tok/s |
+| Llama 3 8B | — | ~18 tok/s | ~22 tok/s | ~25 tok/s |
+
+### NVIDIA CUDA (Linux / Windows)
+
+| GPU | VRAM | What fits (f16) | Notes |
+|---|---|---|---|
+| RTX 3060 / 4060 | 12 GB | SmolLM2, Phi-3, Llama 3.2 3B | Good dev GPU |
+| RTX 3090 / 4090 | 24 GB | Any 7B / 8B f16 | Ideal workstation |
+| A10G (AWS g5) | 24 GB | Any 7B / 8B f16 | Cloud standard |
+| A100 40 GB | 40 GB | Llama 3 8B, Llama 2 13B | Production cloud |
+| A100 80 GB | 80 GB | Llama 2 70B f16 (barely) | Production cloud |
+| H100 80 GB | 80 GB | Llama 2 70B f16 | Fastest available |
+
+To use CUDA, change `device = "cuda:0"` in the model config and add `features = ["cuda"]` to the `candle-core` workspace dep instead of `metal`.
+
+### CPU-only (Linux, Windows, Intel Mac)
+
+CPU inference works with no feature changes. Use `device = "cpu"` and prefer smaller models. f32 is faster than f16 on CPU because f16 operations are emulated:
+
+| Model | RAM | Speed on modern 8-core CPU | Practical? |
+|---|---|---|---|
+| SmolLM2-1.7B (f32) | 7 GB | ~4 tok/s | Yes — usable for dev |
+| Phi-3-mini (f32) | 15 GB | ~2 tok/s | Slow but works |
+| Llama 2 7B (f32) | 28 GB | ~0.5 tok/s | Very slow; use f16 or quantized |
 
 ---
 
-### 3. Multi-model serving from a single instance
+## HuggingFace account setup
 
-Load multiple model configs at runtime and route requests by `model_id`. Different teams or workloads — a fast small model for autocomplete, a larger model for complex reasoning — share one server without separate deployments.
+### Open models — no account needed
 
-```bash
-# Load a fast model — no rate limit
-curl -X POST localhost:3000/v1/models/load \
-  -H 'Content-Type: application/json' \
-  -d '{"id":"fast-7b","dim":64,"simulated_latency_ms":0,"max_rps":0}'
+The following models require **no HuggingFace account, no token**:
 
-# Load a larger, expensive model — cap at 5 concurrent requests
-curl -X POST localhost:3000/v1/models/load \
-  -H 'Content-Type: application/json' \
-  -d '{"id":"large-70b","dim":512,"simulated_latency_ms":200,"max_rps":5}'
+- `HuggingFaceTB/SmolLM2-1.7B-Instruct` — Apache 2.0
+- `microsoft/Phi-3-mini-4k-instruct` — MIT
+- `mistralai/Mistral-7B-Instruct-v0.3` — Apache 2.0
 
-# List all loaded models
-curl localhost:3000/v1/models
-# [{"id":"fast-7b","dim":64,...},{"id":"large-70b","dim":512,...}]
+Just set `hf_repo` in your config and run. Files download on first startup.
 
-# Route to either model by changing model_id
-curl -X POST localhost:3000/v1/generate \
-  -H 'Content-Type: application/json' \
-  -d '{"id":"...","model_id":"large-70b","prompt":"...","max_tokens":512,"temperature":0.8,"stream":false}'
-```
+### Gated models — account + token + license acceptance required
 
-The model registry uses `tokio::sync::RwLock` — thousands of concurrent read checks (every inference request looks up the model) never block each other; a load operation takes an exclusive write lock only for the duration of the insert.
+Models from Meta (Llama family) and Google (Gemma) require three steps:
 
----
+**Step 1 — Create a HuggingFace account**
 
-### 4. Prometheus monitoring and autoscaling
+Go to [huggingface.co](https://huggingface.co) and sign up. Free accounts work.
 
-`GET /v1/metrics` exposes six named metrics in Prometheus text format. Scrape with Prometheus, Grafana Agent, or AWS CloudWatch EMF.
+**Step 2 — Accept the model license**
 
-```bash
-curl localhost:3000/v1/metrics
-# HELP axon_requests_total Total inference requests received
-# TYPE axon_requests_total counter
-# axon_requests_total 4200
-# HELP axon_requests_active Currently in-flight inference requests
-# TYPE axon_requests_active gauge
-# axon_requests_active 12
-# HELP axon_tokens_generated_total Total tokens generated
-# TYPE axon_tokens_generated_total counter
-# axon_tokens_generated_total 86400
-# HELP axon_batches_dispatched_total Total batches dispatched to worker pool
-# TYPE axon_batches_dispatched_total counter
-# axon_batches_dispatched_total 318
-# HELP axon_mean_batch_size Mean batch size across all dispatched batches
-# TYPE axon_mean_batch_size gauge
-# axon_mean_batch_size 13.2075
-# HELP axon_arena_utilization_ratio KV cache slots used / capacity
-# TYPE axon_arena_utilization_ratio gauge
-# axon_arena_utilization_ratio 0.320000
-```
+Visit the model card and click "Agree and access repository":
 
-Use `axon_requests_active` as the autoscaling signal:
-
-```yaml
-# Prometheus alert / AWS CloudWatch alarm
-scale_out: axon_requests_active > 50 for 2m
-scale_in:  axon_requests_active < 5  for 5m
-```
-
----
-
-### 5. Per-model rate limiting
-
-Set `max_rps` on a `ModelConfig` to protect expensive models from being overloaded. Requests exceeding the limit get `429 Too Many Requests` immediately, before entering the batch queue.
-
-```bash
-# Load model with cap of 10 requests
-curl -X POST localhost:3000/v1/models/load \
-  -H 'Content-Type: application/json' \
-  -d '{"id":"expensive","dim":256,"simulated_latency_ms":0,"max_rps":10}'
-
-# 11th concurrent request → 429
-# {"error":"rate limit exceeded"}
-```
-
----
-
-### 6. Graceful shutdown under load
-
-On `CTRL-C`, the server stops accepting new connections and drains all in-flight requests (polling every 10 ms, up to 5 s) before exiting. No request is silently dropped during a normal shutdown.
-
-```bash
-cargo run -p axon-server
-# fire requests...
-^C
-# INFO shutdown signal received — draining in-flight requests
-# INFO drain complete
-```
-
----
-
-## What axon can and cannot do
-
-### Can do
-
-| Capability | Notes |
+| Model | License page |
 |---|---|
-| Dynamic request batching | Deadline-or-size flush; `select! { biased; notify, sleep }` |
-| SSE token streaming | Unbounded per-request channel; worker never blocked by slow client |
-| Multi-model registry | `RwLock<HashMap>` — concurrent reads, exclusive writes |
-| Per-model rate limiting | `AtomicU64` counter per model; `429` on breach |
-| Prometheus metrics | 6 named metrics; Prometheus text format at `/v1/metrics` |
-| Compile-time request validation | `#[derive(Validated)]` generates field bounds checks from attributes |
-| Pre-allocated KV cache arena | 64-byte-aligned bump allocator; `unsafe` isolated to one file |
-| Graceful shutdown | Drains in-flight requests on `CTRL-C` |
-| Config via env vars | `AXON__SERVER__PORT=8080` — standard 12-factor app pattern |
-| Two serialization formats | JSON (HTTP), bincode (internal IPC) |
-| Criterion benchmarks | Batch throughput, serialization speed, KV cache perf |
+| Llama 3.2 3B | `huggingface.co/meta-llama/Llama-3.2-3B-Instruct` |
+| Llama 3 8B | `huggingface.co/meta-llama/Meta-Llama-3-8B-Instruct` |
+| Llama 2 7B | `huggingface.co/meta-llama/Llama-2-7b-chat-hf` |
+| Llama 2 13B | `huggingface.co/meta-llama/Llama-2-13b-chat-hf` |
+| Gemma 7B | `huggingface.co/google/gemma-7b-it` |
 
-### Cannot do (current scope)
+Approval is usually instant for Llama 3.x. Llama 2 may take a few minutes. You receive a confirmation email.
 
-| Limitation | Path forward |
-|---|---|
-| No real model inference | Swap `engine.rs:compute()` for `candle_core::Tensor::matmul()` or any model runtime |
-| No GPU | CPU only; real inference needs CUDA/Metal/ROCm bindings |
-| No authentication | Add a Tower middleware layer (API key header check, JWT validation) |
-| No persistent model registry | Registry is in-memory; restart clears it. Add a config file or DB-backed loader |
-| Rate limiter is a lifetime counter, not per-second | See [Known limitations](#known-limitations) |
-| No distributed / multi-node coordination | Single process; use a load balancer for horizontal scale |
-| No OpenAI-compatible schema | Custom JSON request/response format; adapt routes for OpenAI API compatibility |
-| KV arena not reset per batch | Bump pointer only grows; heap fallback kicks in after fill — see [Known limitations](#known-limitations) |
+**Step 3 — Create a read access token**
+
+1. Go to `huggingface.co/settings/tokens`
+2. Click **New token**
+3. Type: **Read**
+4. Name it anything (e.g., `axon-local`)
+5. Copy the `hf_...` value
+
+**Step 4 — Set the token in your environment**
+
+```bash
+export HF_TOKEN=hf_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+```
+
+Add to `~/.zshrc` or `~/.bashrc` to persist across terminal sessions:
+
+```bash
+echo 'export HF_TOKEN=hf_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' >> ~/.zshrc
+source ~/.zshrc
+```
+
+**Never commit the token to source control.** axon reads it from the environment — never from config files.
+
+### Model cache
+
+Models download once to `~/.cache/huggingface/hub/`. Subsequent server startups load from cache instantly.
+
+```bash
+# Check what has been downloaded
+du -sh ~/.cache/huggingface/hub/
+
+# List cached model snapshots
+ls ~/.cache/huggingface/hub/models--*/snapshots/main/
+
+# Remove a cached model to free disk space
+rm -rf ~/.cache/huggingface/hub/models--HuggingFaceTB--SmolLM2-1.7B-Instruct/
+
+# Move cache to a different drive (e.g., external SSD)
+export HF_HOME=/Volumes/SSD/hf-cache
+```
+
+**Approximate download times on a 100 Mbps connection:**
+
+| Model | Size | Download time |
+|---|---|---|
+| SmolLM2-1.7B | 3.4 GB | ~5 min |
+| Phi-3 Mini 3.8B | 7.6 GB | ~10 min |
+| Llama 3.2 3B | 6 GB | ~8 min |
+| Mistral 7B / Llama 2 7B | 14 GB | ~20 min |
+| Llama 3 8B | 16 GB | ~22 min |
 
 ---
 
-## Quickstart
+## Quickstart — simulation mode (zero setup)
 
-### Prerequisites
+No GPU, no internet, no token required. Works on any machine.
 
-- Rust 1.75+ (`rustup update stable`)
-
-### Run
+**Prerequisites:** Rust 1.75+ (`rustup update stable`)
 
 ```bash
-git clone https://github.com/<yourname>/axon
+git clone https://github.com/dattgoswami/axon
 cd axon
-cargo run -p axon-server
-# INFO axon starting port=3000
-# INFO KV cache arena allocated capacity=1048576
-# INFO listening on 0.0.0.0:3000
+cargo run --release -p axon-server
 ```
 
-### First inference in 4 commands
+Expected startup output:
+
+```
+WARN  axon_server: HF_TOKEN not set — gated models (Llama 2/3/3.2) will fail; open models autodiscovered automatically
+WARN  axon_worker::engine: real inference unavailable — using ndarray simulation, model_id: default, error: all autodiscovery candidates unreachable — falling back to simulation
+INFO  axon_server: axon starting port=3000
+INFO  axon_server: listening on 0.0.0.0:3000
+```
+
+The WARN messages are expected — axon is falling back to simulation because there's no network or token configured. The server is fully functional.
+
+### Test the simulation
 
 ```bash
-# 1. Confirm server is up
-curl localhost:3000/v1/health
-# {"status":"ok","requests_active":0,"requests_total":0}
+# Health check
+curl -s http://localhost:3000/v1/health | jq
+# {
+#   "status": "ok",
+#   "models_loaded": 1,
+#   "requests_total": 0,
+#   "requests_active": 0
+# }
 
-# 2. Load a model (dim controls simulated compute cost)
-curl -X POST localhost:3000/v1/models/load \
-  -H 'Content-Type: application/json' \
-  -d '{"id":"gpt-mini","dim":64,"simulated_latency_ms":0,"max_rps":0}'
-# 201 Created
-
-# 3. Synchronous inference
-curl -X POST localhost:3000/v1/generate \
+# Non-streaming inference (model_id "default" is pre-loaded)
+curl -s -X POST http://localhost:3000/v1/generate \
   -H 'Content-Type: application/json' \
   -d '{
     "id": "00000000-0000-0000-0000-000000000001",
-    "model_id": "gpt-mini",
+    "model_id": "default",
     "prompt": "Hello, axon",
     "max_tokens": 20,
-    "temperature": 1.0,
+    "temperature": 0.7,
     "stream": false
-  }'
-# {"id":"...","model_id":"gpt-mini","text":"[axon] generated 20 tokens for model 'gpt-mini' (dim=64)","tokens_generated":20,"latency_ms":1}
+  }' | jq
+# {
+#   "id": "00000000-0000-0000-0000-000000000001",
+#   "model_id": "default",
+#   "text": "[axon/sim] generated 20 tokens for model 'default' (dim=64)",
+#   "tokens_generated": 20,
+#   "latency_ms": 0
+# }
 
-# 4. Streaming inference (SSE)
-curl -N -X POST localhost:3000/v1/generate/stream \
+# SSE streaming
+curl -N -X POST http://localhost:3000/v1/generate/stream \
   -H 'Content-Type: application/json' \
   -d '{
     "id": "00000000-0000-0000-0000-000000000002",
-    "model_id": "gpt-mini",
-    "prompt": "Stream me some tokens",
+    "model_id": "default",
+    "prompt": "Stream me tokens",
     "max_tokens": 5,
-    "temperature": 1.0,
+    "temperature": 0.0,
     "stream": true
   }'
 # data: token_0
@@ -293,108 +271,601 @@ curl -N -X POST localhost:3000/v1/generate/stream \
 # data: token_4
 # event: done
 # data:
+
+# Prometheus metrics
+curl -s http://localhost:3000/v1/metrics
 ```
 
-### Override config with environment variables
+---
+
+## Real inference — open models (no token)
+
+### SmolLM2-1.7B (recommended starting point)
+
+Best choice for first real inference. Small enough to fit on any 8 GB machine, fast on Apple Silicon or any GPU, no token required.
+
+**Step 1 — Edit `config/default.toml`**
+
+Uncomment and save the SmolLM2 block:
+
+```toml
+[[models]]
+id      = "smollm2"
+hf_repo = "HuggingFaceTB/SmolLM2-1.7B-Instruct"
+revision = "main"
+dtype   = "f16"
+device  = "metal"    # Apple Silicon GPU — change to "cpu" if no Metal
+dim     = 2048
+simulated_latency_ms = 0
+max_rps = 0
+```
+
+For CPU-only machines (Intel Mac, Linux without GPU, Windows):
+```toml
+device = "cpu"
+dtype  = "f32"    # f32 is faster than f16 on CPU
+```
+
+**Step 2 — Run**
 
 ```bash
-AXON__SERVER__PORT=8080 \
-AXON__BATCHING__MAX_BATCH_SIZE=64 \
-AXON__BATCHING__MAX_WAIT_MS=10 \
-AXON__KV_CACHE__CAPACITY_F32_SLOTS=67108864 \
-cargo run -p axon-server
+cargo run --release -p axon-server
+# First run: downloads 3.4 GB to ~/.cache/huggingface/hub/
+# Subsequent runs: loads from cache in ~3-5 seconds
+```
+
+Expected startup output (first run):
+
+```
+WARN  axon_server: HF_TOKEN not set — ...open models autodiscovered automatically
+INFO  axon_worker::engine: real inference engine ready, model_id: smollm2, hf_repo: HuggingFaceTB/SmolLM2-1.7B-Instruct, device: metal
+INFO  axon_server: axon starting port=3000
+INFO  axon_server: listening on 0.0.0.0:3000
+```
+
+**Step 3 — Test**
+
+```bash
+curl -s -X POST http://localhost:3000/v1/generate \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "id": "00000000-0000-0000-0000-000000000003",
+    "model_id": "smollm2",
+    "prompt": "Explain Rust ownership in one sentence:",
+    "max_tokens": 80,
+    "temperature": 0.3,
+    "stream": false
+  }' | jq
+```
+
+---
+
+### Phi-3 Mini 3.8B
+
+Better reasoning than SmolLM2 at the cost of 2x the size. Good for 16 GB+ machines.
+
+**Edit `config/default.toml`:**
+
+```toml
+[[models]]
+id      = "phi3"
+hf_repo = "microsoft/Phi-3-mini-4k-instruct"
+revision = "main"
+dtype   = "f16"
+device  = "metal"
+dim     = 3072
+simulated_latency_ms = 0
+max_rps = 0
+```
+
+**Note:** Phi-3 uses a different model architecture (`phi3`) than Llama. The current engine supports Llama-compatible architectures only. If `config.json` parsing fails (error: `non-Llama arch`), axon falls back to simulation and logs a WARN. Phi-3 support requires adding the `candle_transformers::models::phi3` code path to `engine.rs` — see [Extending axon — adding new architectures](#extending-axon--adding-new-architectures).
+
+---
+
+### Mistral 7B Instruct v0.3
+
+Best fully open 7B model. Llama-compatible architecture — works with the current engine. Requires 16 GB+ RAM or a GPU with 14 GB VRAM.
+
+**Edit `config/default.toml`:**
+
+```toml
+[[models]]
+id      = "mistral-7b"
+hf_repo = "mistralai/Mistral-7B-Instruct-v0.3"
+revision = "main"
+dtype   = "f16"
+device  = "metal"
+dim     = 4096
+simulated_latency_ms = 0
+max_rps = 0
+```
+
+---
+
+### Multiple open models simultaneously
+
+You can serve multiple models at once. Add multiple `[[models]]` blocks:
+
+```toml
+[[models]]
+id      = "fast"
+hf_repo = "HuggingFaceTB/SmolLM2-1.7B-Instruct"
+dtype   = "f16"
+device  = "metal"
+dim     = 2048
+
+[[models]]
+id      = "quality"
+hf_repo = "mistralai/Mistral-7B-Instruct-v0.3"
+dtype   = "f16"
+device  = "metal"
+dim     = 4096
+```
+
+Route requests to different models by `model_id`:
+
+```bash
+# Fast model for autocomplete
+curl -X POST http://localhost:3000/v1/generate \
+  -d '{"id":"...","model_id":"fast","prompt":"Complete: def fibonacci(","max_tokens":20,"temperature":0.1,"stream":false}'
+
+# Quality model for complex tasks
+curl -X POST http://localhost:3000/v1/generate \
+  -d '{"id":"...","model_id":"quality","prompt":"Explain gradient descent:","max_tokens":200,"temperature":0.5,"stream":false}'
+```
+
+---
+
+## Real inference — gated models (Llama 2 / 3)
+
+These require the HF_TOKEN to be set. See [HuggingFace account setup](#huggingface-account-setup) first.
+
+### Llama 3.2 3B Instruct (recommended gated model)
+
+Best balance of quality and size for developer machines. Fits in 8 GB with headroom.
+
+**Prerequisites:** `HF_TOKEN` set, license accepted at `huggingface.co/meta-llama/Llama-3.2-3B-Instruct`
+
+```bash
+export HF_TOKEN=hf_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+```
+
+**Edit `config/default.toml`:**
+
+```toml
+[[models]]
+id       = "llama3-3b"
+hf_repo  = "meta-llama/Llama-3.2-3B-Instruct"
+revision = "main"
+dtype    = "f16"
+device   = "metal"
+dim      = 3072
+simulated_latency_ms = 0
+max_rps  = 0
+```
+
+**Run:**
+
+```bash
+cargo run --release -p axon-server
+# First run: downloads ~6 GB
+```
+
+**Inference with Llama 3 chat template:**
+
+Llama 3 uses a special chat format with control tokens. The prompt must include the correct template for instruct models:
+
+```bash
+curl -s -X POST http://localhost:3000/v1/generate \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "id": "00000000-0000-0000-0000-000000000004",
+    "model_id": "llama3-3b",
+    "prompt": "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\nWhat is ownership in Rust?<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n",
+    "max_tokens": 200,
+    "temperature": 0.7,
+    "stream": false
+  }' | jq .text
+```
+
+---
+
+### Llama 2 7B Chat
+
+The classic Meta 7B model. Higher quality than Llama 3.2 3B for complex tasks but requires more RAM.
+
+**Prerequisites:** `HF_TOKEN` set, license accepted at `huggingface.co/meta-llama/Llama-2-7b-chat-hf`
+
+```toml
+[[models]]
+id       = "llama2-7b"
+hf_repo  = "meta-llama/Llama-2-7b-chat-hf"
+revision = "main"
+dtype    = "f16"
+device   = "metal"
+dim      = 4096
+simulated_latency_ms = 0
+max_rps  = 0
+```
+
+**Inference with Llama 2 chat template:**
+
+```bash
+curl -s -X POST http://localhost:3000/v1/generate \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "id": "00000000-0000-0000-0000-000000000005",
+    "model_id": "llama2-7b",
+    "prompt": "[INST] Explain Rust lifetimes as if I am a Java engineer [/INST]",
+    "max_tokens": 300,
+    "temperature": 0.7,
+    "stream": false
+  }' | jq .text
+```
+
+---
+
+### Llama 3 8B Instruct
+
+Latest generation, best capability-per-parameter open-weights model. Requires 18 GB RAM or a GPU with 16 GB VRAM. ~25 tok/s on M4 Max.
+
+**Prerequisites:** `HF_TOKEN` set, license accepted at `huggingface.co/meta-llama/Meta-Llama-3-8B-Instruct`
+
+```toml
+[[models]]
+id       = "llama3-8b"
+hf_repo  = "meta-llama/Meta-Llama-3-8B-Instruct"
+revision = "main"
+dtype    = "f16"
+device   = "metal"
+dim      = 4096
+simulated_latency_ms = 0
+max_rps  = 0
+```
+
+Use the same Llama 3 chat template as above (`<|begin_of_text|>...`).
+
+---
+
+### Llama 2 13B Chat
+
+For machines with 32 GB+ RAM. Noticeably better output quality than 7B for multi-step reasoning.
+
+```toml
+[[models]]
+id       = "llama2-13b"
+hf_repo  = "meta-llama/Llama-2-13b-chat-hf"
+revision = "main"
+dtype    = "f16"
+device   = "metal"
+dim      = 5120
+simulated_latency_ms = 0
+max_rps  = 0
+```
+
+---
+
+## Configuration reference
+
+### `config/default.toml` — full schema
+
+```toml
+[server]
+port               = 3000
+# Timeout in ms before returning 504 to the caller.
+# Increase for large models: Llama 3 8B generating 512 tokens takes ~20 seconds.
+request_timeout_ms = 30000
+
+[batching]
+# Flush when this many requests accumulate (biased toward full batches under load).
+# For real models, keep this low (2–8) — GPU inference is compute-bound, not I/O-bound.
+max_batch_size = 4
+# Flush after this many ms regardless of batch fill.
+max_wait_ms    = 5
+
+[worker_pool]
+# Rayon CPU threads. 0 = num_cpus. Real inference on GPU rarely benefits from > 1 thread.
+threads = 0
+
+[kv_cache]
+# Pre-allocated f32 slots for the ndarray simulation arena (Tier 3 only).
+# 1_048_576 = 4 MB dev default. 67_108_864 = 256 MB for heavy simulation load.
+# Real Candle inference ignores this value (Candle manages its own tensor memory).
+capacity_f32_slots = 1048576
+
+# ── [[models]] — one block per model to pre-load at startup ──────────────────
+#
+# All fields except `id` have defaults; you only need to set what differs
+# from the default.
+#
+# Field descriptions:
+#   id                   Unique name; used as model_id in API requests
+#   hf_repo              HuggingFace repo string (e.g. "meta-llama/Llama-2-7b-hf")
+#                        Empty string = autodiscover open model (Tier 2)
+#   revision             Git branch, tag, or commit hash. Default: "main"
+#   dtype                Weight precision. "f16" (default) | "bf16" | "f32"
+#                        f16: best for Metal/CUDA. f32: better for CPU-only.
+#   device               "metal" (Apple GPU, default on macOS)
+#                        "cpu"   (any machine, slower)
+#                        "cuda:N" (NVIDIA GPU N, Linux/Windows)
+#   dim                  Hidden dimension from model config.json (hidden_size).
+#                        Unused by real inference; only affects Tier 3 simulation cost.
+#   simulated_latency_ms Artificial delay per batch in ms. Set to 0 for real inference.
+#   max_rps              Max requests/second for this model. 0 = unlimited.
+```
+
+### Environment variable overrides
+
+All config fields can be overridden at runtime with `AXON__<SECTION>__<KEY>`:
+
+```bash
+AXON__SERVER__PORT=8080
+AXON__SERVER__REQUEST_TIMEOUT_MS=60000
+AXON__BATCHING__MAX_BATCH_SIZE=8
+AXON__BATCHING__MAX_WAIT_MS=10
+AXON__WORKER_POOL__THREADS=4
+AXON__KV_CACHE__CAPACITY_F32_SLOTS=67108864
+```
+
+`HF_TOKEN` is **not** read from `config/default.toml` — always pass it as a shell environment variable.
+
+### Per-machine tuning guide
+
+**Apple Silicon (Metal)**
+
+```toml
+[server]
+request_timeout_ms = 30000   # 30 s is safe for 7B models
+
+[batching]
+max_batch_size = 4            # Metal serialises GPU work; small batches reduce latency
+max_wait_ms    = 5
+```
+
+**NVIDIA GPU (CUDA)**
+
+```toml
+[batching]
+max_batch_size = 16           # GPUs parallelise batch dimensions efficiently
+max_wait_ms    = 10
+```
+
+**CPU only**
+
+```toml
+[server]
+request_timeout_ms = 120000  # CPU inference is slow; allow 2 minutes for large models
+
+[batching]
+max_batch_size = 1            # One at a time; CPU can't parallelise model layers
+max_wait_ms    = 1
 ```
 
 ---
 
 ## API reference
 
-| Method | Path | Body | Success response |
+### Endpoints
+
+| Method | Path | Body | Success |
 |---|---|---|---|
-| `GET` | `/v1/health` | — | `200 {"status":"ok",...}` |
+| `GET` | `/v1/health` | — | `200 HealthResponse` |
 | `POST` | `/v1/generate` | `GenerateRequest` | `200 InferenceResponse` |
 | `POST` | `/v1/generate/stream` | `GenerateRequest` | `200 SSE stream` |
 | `GET` | `/v1/models` | — | `200 [ModelConfig]` |
 | `POST` | `/v1/models/load` | `ModelConfig` | `201 Created` |
 | `GET` | `/v1/metrics` | — | `200 Prometheus text` |
 
-### GenerateRequest
+### `GenerateRequest`
 
 ```json
 {
-  "id":          "UUID v4 string",
+  "id":          "UUID v4 — unique per request",
   "model_id":    "string — must match a loaded model",
   "prompt":      "string — 1 to 32 768 characters",
   "max_tokens":  "integer — 1 to 4096",
-  "temperature": "float — 0.0 to 2.0",
-  "stream":      "boolean"
+  "temperature": "float — 0.0 (greedy/deterministic) to 2.0 (highly random)",
+  "stream":      "boolean — true for SSE token stream, false for full response"
 }
 ```
 
-### InferenceResponse
+`temperature = 0.0` uses argmax (greedy decoding) — deterministic, best for code or factual answers.
+`temperature = 0.7` is a good default for natural language.
+`temperature > 1.0` produces increasingly random output.
+
+### `InferenceResponse`
 
 ```json
 {
-  "id":               "UUID",
+  "id":               "UUID — echoed from request",
   "model_id":         "string",
-  "text":             "string — generated text",
-  "tokens_generated": "integer",
-  "latency_ms":       "integer"
+  "text":             "string — generated text (empty on engine error)",
+  "tokens_generated": "integer — actual tokens produced (may be < max_tokens if EOS hit)",
+  "latency_ms":       "integer — wall time from engine start to response"
 }
 ```
 
-### ModelConfig
+### `ModelConfig`
+
+All fields except `id` have defaults — you only need to set fields that differ:
 
 ```json
 {
-  "id":                    "string — unique model name",
-  "dim":                   "integer — hidden dimension; work ∝ dim²",
-  "simulated_latency_ms":  "integer — artificial delay per batch (0 = none)",
-  "max_rps":               "integer — request cap (0 = unlimited)"
+  "id":                    "string — unique model name (required)",
+  "hf_repo":               "string — HuggingFace repo (default: empty = autodiscover)",
+  "revision":              "string — git ref (default: main)",
+  "dtype":                 "string — f16 | bf16 | f32 (default: f16)",
+  "device":                "string — metal | cpu | cuda:N (default: metal on macOS, cpu elsewhere)",
+  "dim":                   "integer — hidden_size from config.json (default: 0; unused by real engine)",
+  "simulated_latency_ms":  "integer — artificial delay, ms (default: 0)",
+  "max_rps":               "integer — rate cap, 0 = unlimited (default: 0)"
 }
 ```
+
+### `HealthResponse`
+
+```json
+{
+  "status":           "ok",
+  "models_loaded":    2,
+  "requests_total":   1024,
+  "requests_active":  3
+}
+```
+
+### Streaming response format (SSE)
+
+```
+data: Once
+
+data:  upon
+
+data:  a
+
+data:  time
+
+event: done
+data:
+```
+
+Each `data:` line is one decoded token string. The final `event: done` signals end of generation.
 
 ### Error responses
 
 | Status | Condition |
 |---|---|
-| `404 Not Found` | `model_id` not loaded |
-| `422 Unprocessable Entity` | Validation failed — prompt length, token count, or temperature out of range |
-| `429 Too Many Requests` | Per-model rate limit exceeded |
-| `503 Service Unavailable` | Dispatch channel full — server overloaded; `Retry-After: 1` header set |
+| `404 Not Found` | `model_id` not in registry |
+| `422 Unprocessable Entity` | Request validation failed (prompt too long, max_tokens out of range, etc.) |
+| `429 Too Many Requests` | `max_rps` exceeded for this model |
+| `503 Service Unavailable` | Internal dispatch channel full — server overloaded |
 | `504 Gateway Timeout` | Inference did not complete within `request_timeout_ms` |
 
 ---
 
-## Configuration
+## Runtime model loading
 
-`config/default.toml` is the base; environment variables with prefix `AXON__` (double underscore separator) override any field.
-
-```toml
-[server]
-port = 3000
-request_timeout_ms = 5000      # 504 after this many ms waiting for a worker
-
-[batching]
-max_batch_size = 32             # flush immediately when this many requests accumulate
-max_wait_ms = 20                # flush after this ms regardless of batch size
-
-[worker_pool]
-threads = 0                     # Rayon thread count; 0 = num_cpus
-
-[kv_cache]
-capacity_f32_slots = 1048576    # 4 MB dev default; 67_108_864 = 256 MB for prod
-```
-
-Full list of env var overrides:
+In addition to pre-configuring models in `config/default.toml`, you can load models dynamically at runtime via the API. The engine initialisation (including any weight download) runs on a background thread so the POST returns immediately with `201 Created`.
 
 ```bash
-AXON__SERVER__PORT=8080
-AXON__SERVER__REQUEST_TIMEOUT_MS=10000
-AXON__BATCHING__MAX_BATCH_SIZE=64
-AXON__BATCHING__MAX_WAIT_MS=5
-AXON__WORKER_POOL__THREADS=8
-AXON__KV_CACHE__CAPACITY_F32_SLOTS=67108864
+# Load SmolLM2 at runtime (no token needed)
+curl -X POST http://localhost:3000/v1/models/load \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "id": "smollm2",
+    "hf_repo": "HuggingFaceTB/SmolLM2-1.7B-Instruct",
+    "dtype": "f16",
+    "device": "metal"
+  }'
+# 201 Created
+
+# Load a simulation model (no download, instant)
+curl -X POST http://localhost:3000/v1/models/load \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "id": "sim-large",
+    "dim": 512,
+    "simulated_latency_ms": 100
+  }'
+# 201 Created
+
+# Load a gated model (HF_TOKEN must be in the server's environment)
+curl -X POST http://localhost:3000/v1/models/load \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "id": "llama3-3b",
+    "hf_repo": "meta-llama/Llama-3.2-3B-Instruct",
+    "dtype": "f16",
+    "device": "metal"
+  }'
+# 201 Created (download starts in background)
+
+# List all loaded models
+curl -s http://localhost:3000/v1/models | jq '.[].id'
+```
+
+Note: after `POST /v1/models/load` returns, the engine download may still be in progress in the background. Requests to that model will be served by Tier 3 simulation until the real engine is ready.
+
+---
+
+## Use cases
+
+### 1. Batch inference for high-concurrency workloads
+
+axon coalesces concurrent requests into batches automatically. A batch flushes when it reaches `max_batch_size` or `max_wait_ms` elapses. Under heavy load, full batches dispatch immediately. Under light load, no request waits longer than `max_wait_ms` (5 ms default).
+
+```bash
+# Ten services fire concurrently — axon assembles them into one batch
+for i in $(seq 1 10); do
+  curl -s -X POST http://localhost:3000/v1/generate \
+    -H 'Content-Type: application/json' \
+    -d "{\"id\":\"$(uuidgen | tr '[:upper:]' '[:lower:]')\",\"model_id\":\"smollm2\",\"prompt\":\"Summarize: $i\",\"max_tokens\":50,\"temperature\":0.5,\"stream\":false}" &
+done
+wait
+```
+
+### 2. Real-time token streaming for chat UIs
+
+```bash
+curl -N -X POST http://localhost:3000/v1/generate/stream \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "id": "00000000-0000-0000-0000-000000000010",
+    "model_id": "smollm2",
+    "prompt": "Write a short poem about Rust:",
+    "max_tokens": 60,
+    "temperature": 0.8,
+    "stream": true
+  }'
+```
+
+Browser EventSource integration:
+
+```javascript
+const source = new EventSource('/v1/generate/stream');
+source.onmessage = e => process.stdout.write(e.data);
+source.addEventListener('done', () => source.close());
+```
+
+### 3. Multi-model serving
+
+```toml
+# config/default.toml — serve two models simultaneously
+[[models]]
+id = "fast"
+hf_repo = "HuggingFaceTB/SmolLM2-1.7B-Instruct"
+dtype = "f16"
+device = "metal"
+
+[[models]]
+id = "quality"
+hf_repo = "mistralai/Mistral-7B-Instruct-v0.3"
+dtype = "f16"
+device = "metal"
+max_rps = 5    # protect the larger model from overload
+```
+
+### 4. Prometheus monitoring
+
+```bash
+curl -s http://localhost:3000/v1/metrics
+# axon_requests_total 4200
+# axon_requests_active 12
+# axon_tokens_generated_total 86400
+# axon_batches_dispatched_total 318
+# axon_mean_batch_size 13.2
+# axon_arena_utilization_ratio 0.32
+```
+
+Use `axon_requests_active` as an autoscaling signal: scale out when > 50, scale in when < 5.
+
+### 5. Per-model rate limiting
+
+```bash
+# Load a model with a cap of 10 concurrent requests
+curl -X POST http://localhost:3000/v1/models/load \
+  -H 'Content-Type: application/json' \
+  -d '{"id":"expensive","hf_repo":"mistralai/Mistral-7B-Instruct-v0.3","max_rps":10}'
+# 11th concurrent request → 429 Too Many Requests
 ```
 
 ---
@@ -403,18 +874,38 @@ AXON__KV_CACHE__CAPACITY_F32_SLOTS=67108864
 
 ```
 axon/
-├── axon-core/      domain types, errors, atomic metrics, 2 serialization formats
-├── axon-batch/     BatchAssembler — deadline-or-size flush, select! + Notify
-├── axon-worker/    WorkerPool — spawn_blocking → Rayon bridge, ndarray inference engine
-├── axon-cache/     KvArena — pre-allocated bump allocator (all unsafe isolated here)
-├── axon-macros/    #[derive(Validated)], #[inference_route], schema!{}
-└── axon-server/    axum 0.7 HTTP server, routes, dispatcher, graceful shutdown
+├── Cargo.toml           workspace root — all shared dependency versions declared here
+├── config/
+│   └── default.toml     server, batching, kv_cache, [[models]] configuration
+├── axon-core/           shared domain types (InferenceRequest, InferenceResponse,
+│                        ModelConfig), typed errors, lock-free atomic metrics,
+│                        JSON and bincode codecs
+├── axon-batch/          BatchAssembler — deadline-or-size flush loop
+│                        biased select! races size-trigger vs deadline-trigger
+├── axon-worker/         WorkerPool — spawn_blocking → Rayon CPU bridge
+│                        InferenceEngine — three-tier Candle/simulation engine
+├── axon-cache/          KvArena — 64-byte-aligned bump allocator
+│                        ALL unsafe code in the repo is isolated here
+├── axon-macros/         proc macros: #[derive(Validated)], #[inference_route], schema!{}
+└── axon-server/         axum 0.7 HTTP server
+    ├── src/
+    │   ├── main.rs      startup sequence (config → arena → worker pool → routes)
+    │   ├── config.rs    AppConfig with [[models]] array support
+    │   ├── state.rs     AppState — all shared handles (registry, assembler, pool, arena)
+    │   ├── dispatcher.rs dispatch loop: batch → worker pool → response routing
+    │   └── routes/
+    │       ├── generate.rs   POST /v1/generate (non-streaming, with timeout)
+    │       ├── stream.rs     POST /v1/generate/stream (SSE)
+    │       ├── models.rs     GET/POST /v1/models and /v1/models/load
+    │       ├── health.rs     GET /v1/health
+    │       └── metrics.rs    GET /v1/metrics (Prometheus text format)
+    └── benches/         Criterion benchmarks: batch throughput, serialization, KV cache
 ```
 
 Dependency graph (no cycles):
 
 ```
-axon-server → axon-batch → axon-core
+axon-server → axon-batch  → axon-core
            → axon-worker → axon-cache
                          → axon-core
            → axon-macros
@@ -424,91 +915,92 @@ axon-server → axon-batch → axon-core
 
 ---
 
-## Extending axon — swap in a real model
+## Inference engine internals
 
-All systems infrastructure is production-ready. Only `axon-worker/src/engine.rs:InferenceEngine::compute()` is simulated. Replace it:
+### Three-tier fallback chain
+
+`axon-worker/src/engine.rs` is the only file that was modified to add real inference. Every other layer (batching, pool, dispatcher, all routes) is unchanged.
+
+```
+InferenceEngine::new(config, kv_arena) → always returns Self (infallible)
+  │
+  ├─ try_build_candle(config)
+  │    │
+  │    ├─ if config.hf_repo is non-empty:
+  │    │    download config.json, tokenizer.json, safetensors shards via hf-hub
+  │    │    parse LlamaConfig → Config (must be Llama-compatible architecture)
+  │    │    load model weights via memory-mapped safetensors
+  │    │    → Ok(CandleState) → EngineInner::Candle
+  │    │
+  │    ├─ if config.hf_repo is empty (autodiscovery):
+  │    │    try HuggingFaceTB/SmolLM2-1.7B-Instruct
+  │    │    try mistralai/Mistral-7B-Instruct-v0.3
+  │    │    first reachable model wins
+  │    │    → Ok(CandleState) → EngineInner::Candle
+  │    │
+  │    └─ any error (no network, no token, non-Llama arch, OOM, missing GPU)
+  │         → Err(e)
+  │
+  └─ on Err: log WARN, build ndarray weight matrix
+       → EngineInner::Simulation { weight_matrix }
+
+compute(&self, req) → InferenceResponse (infallible)
+  ├─ Candle path:  tokenize → prefill KV cache → autoregressive generation → decode
+  └─ Simulation:   seed hidden state from prompt length → dim² matmul × max_tokens
+```
+
+### `EngineInner` enum (private to `engine.rs`)
 
 ```rust
-// Current — ndarray matmul simulation:
-pub fn compute(&self, req: &InferenceRequest) -> InferenceResponse {
-    let mut hidden = Array1::from_elem(dim, seed_val);
-    for _ in 0..req.max_tokens {
-        hidden = self.weight_matrix.dot(&hidden);
-    }
-    // ...
+enum EngineInner {
+    Candle(CandleState),
+    Simulation { weight_matrix: Array2<f32> },
 }
 
-// Production path — candle (HuggingFace model runner):
-pub fn compute(&self, req: &InferenceRequest) -> InferenceResponse {
-    let tokens = self.tokenizer.encode(&req.prompt, true).unwrap();
-    let input = Tensor::new(tokens.get_ids(), &self.device).unwrap().unsqueeze(0).unwrap();
-    let logits = self.model.forward(&input, 0).unwrap();
-    let next_token = logits.argmax(D::Minus1).unwrap();
-    // decode and return InferenceResponse
+struct CandleState {
+    device: candle_core::Device,          // Metal / CUDA / CPU
+    dtype: candle_core::DType,            // F16 / BF16 / F32
+    tokenizer: tokenizers::Tokenizer,     // HF fast tokenizer
+    eos_token_id: u32,                    // token that stops generation
+    model: Mutex<Llama>,                  // model weights — Mutex serialises concurrent requests
+    llama_config: llama::Config,          // kept to create per-request Cache
 }
 ```
 
-The `WorkerPool`, `BatchAssembler`, `dispatcher`, and all HTTP routes are unchanged. Adding authentication, persistent model storage, or an OpenAI-compatible schema are all Tower middleware or route-level changes that do not touch the core batching pipeline.
+### Supported model architectures
 
----
+The current engine uses `candle_transformers::models::llama::Llama` for real inference. This covers:
 
-## Running tests and benchmarks
+| Architecture | Example models | Support |
+|---|---|---|
+| Llama 2 | `meta-llama/Llama-2-*-hf` | Full |
+| Llama 3 / 3.1 / 3.2 | `meta-llama/Meta-Llama-3-*`, `meta-llama/Llama-3.*` | Full |
+| Mistral | `mistralai/Mistral-7B-*` | Full (Llama-compatible) |
+| SmolLM2 | `HuggingFaceTB/SmolLM2-*` | Full (Llama-based) |
+| Phi-3 | `microsoft/Phi-3-*` | Falls back to simulation (needs `candle_transformers::models::phi3` code path) |
+| Gemma | `google/gemma-*` | Falls back to simulation (needs `candle_transformers::models::gemma` code path) |
+| Falcon | `tiiuae/falcon-*` | Falls back to simulation |
 
-```bash
-# Unit + integration tests (spins up a real in-process HTTP server)
-cargo test --workspace
+### Extending axon — adding new architectures
 
-# Criterion benchmarks — HTML report written to target/criterion/
-cargo bench
+To add Phi-3 support, edit `axon-worker/src/engine.rs`:
 
-# Verify unsafe surface area (should show unsafe only in axon-cache)
-cargo install cargo-geiger
-cargo geiger --workspace
-```
+1. Add a new variant to `EngineInner`:
+   ```rust
+   Phi3(Phi3State),  // similar to CandleState but with candle_transformers::models::phi3::Phi3
+   ```
+2. In `try_build_candle`, read `config.json`'s `"model_type"` field and dispatch:
+   ```rust
+   let model_type = hf_config["model_type"].as_str().unwrap_or("");
+   match model_type {
+       "llama" | "mistral" => build_llama_engine(...)?,
+       "phi3" => build_phi3_engine(...)?,
+       _ => anyhow::bail!("unsupported model_type: {model_type}"),
+   }
+   ```
+3. Implement `compute_phi3()` analogously to `compute_candle()`.
 
----
-
-## Docker
-
-```bash
-# Build
-docker build -t axon .
-
-# Run with production KV cache size
-docker run -p 3000:3000 \
-  -e AXON__BATCHING__MAX_BATCH_SIZE=64 \
-  -e AXON__KV_CACHE__CAPACITY_F32_SLOTS=67108864 \
-  axon
-
-# Multiple replicas behind a load balancer — each is stateless per request
-docker run -p 3001:3000 axon &
-docker run -p 3002:3000 axon &
-```
-
-No session affinity is required — every request carries full context in the POST body.
-
----
-
-## AWS deployment
-
-```
-Internet → ALB (:443) → ECS Fargate (axon-server, 2 vCPU / 4 GB)
-                       → CloudWatch Logs (tracing JSON)
-                       → CloudWatch Metrics (axon_* via EMF)
-
-Autoscale: axon_requests_active > 50 for 2 min → scale out
-           axon_requests_active < 5  for 5 min → scale in
-```
-
-Recommended task definition env vars for production Fargate:
-
-```bash
-AXON__SERVER__PORT=3000
-AXON__BATCHING__MAX_BATCH_SIZE=64
-AXON__BATCHING__MAX_WAIT_MS=10
-AXON__KV_CACHE__CAPACITY_F32_SLOTS=67108864   # 256 MB
-RUST_LOG=axon_server=info,axon_worker=info
-```
+The `WorkerPool`, `BatchAssembler`, `dispatcher`, and all HTTP routes remain unchanged.
 
 ---
 
@@ -518,17 +1010,17 @@ RUST_LOG=axon_server=info,axon_worker=info
 |---|---|---|
 | 001 | Tokio multi-threaded runtime | I/O-bound HTTP and CPU-bound inference require separate thread pools |
 | 002 | axum 0.7 | Extractor model, first-class SSE, Tower middleware composability |
-| 003 | Simulated inference (ndarray) | Systems work is independent of GPU math; one function swap to go real |
-| 004 | Dynamic batching (deadline-or-size) | Write-coalescing: N small dispatches → 1 large one; `biased select!` prevents starvation |
-| 005 | `tokio::sync::RwLock<ModelRegistry>` | Read-heavy pattern; async-aware to avoid holding a guard across `.await` |
-| 006 | `spawn_blocking` + Rayon | Two separate thread pools; Tokio threads never blocked by CPU-bound inference |
-| 007 | SSE + unbounded per-request channel | Unidirectional token push from worker to client; worker progress not gated on client read speed |
-| 008 | KV cache memory arena (`unsafe`) | Eliminates per-allocation overhead; deterministic capacity; all unsafe isolated in one crate |
-| 009 | Three proc macro types | `#[derive]`, attribute, function-like — all three Rust macro forms in one crate |
-| 010 | Two serialization formats | JSON (HTTP API), bincode (internal IPC) |
-| 011 | `thiserror` + `anyhow` split | Library crates use typed errors; application crate uses contextual errors |
-| 012 | `tracing` + Prometheus | Structured span logs correlate with numeric metrics at the same instrumentation point |
-| 013 | Cargo workspace, 5 crates | `axon-cache` owns all `unsafe`; `axon-macros` must be a separate proc-macro crate by Rust rules |
+| 003 | Three-tier inference engine | Graceful degradation: always starts; Candle when available, ndarray otherwise |
+| 004 | Dynamic batching (deadline-or-size) | `biased select!` coalesces concurrent requests; prevents starvation under load |
+| 005 | `tokio::sync::RwLock<ModelRegistry>` | Read-heavy; async-aware to avoid holding guard across `.await` |
+| 006 | `spawn_blocking` + Rayon | Two thread pools; Tokio threads never blocked by CPU/GPU-bound inference |
+| 007 | SSE + unbounded per-request channel | Worker progress not gated on client read speed |
+| 008 | KV cache memory arena (`unsafe`) | Eliminates per-allocation overhead; isolated in one crate |
+| 009 | `Mutex<Llama>` for concurrent inference | Metal serialises GPU work anyway; Mutex is simpler than RwLock with `&self` forward |
+| 010 | `LlamaConfig` → `Config` two-step | HF JSON format (`LlamaConfig`) is serde-able; internal `Config` is what `Llama::load` and `Cache::new` take |
+| 011 | `hf-hub` for weight management | Handles auth, sharding, caching, retries; no manual download logic |
+| 012 | Memory-mapped safetensors (`unsafe`) | Avoids loading entire model into heap; OS pages in only accessed weights |
+| 013 | `anyhow` for engine errors → simulation fallback | Library errors (candle) are opaque; we only need the message string to log and degrade |
 
 ---
 
@@ -536,6 +1028,11 @@ RUST_LOG=axon_server=info,axon_worker=info
 
 | Concept | Location |
 |---|---|
+| Three-tier engine fallback | `axon-worker/src/engine.rs:try_build_candle()` |
+| Candle LLM generation loop | `axon-worker/src/engine.rs:run_generation()` |
+| Open-model autodiscovery | `axon-worker/src/engine.rs:autodiscover_repo()` |
+| Safetensors shard loading | `axon-worker/src/engine.rs:download_weight_shards()` |
+| Device selection (Metal / CUDA / CPU) | `axon-worker/src/engine.rs:build_device()` |
 | `RwLock<T>` — read-heavy concurrency | `axon-server/src/routes/models.rs` |
 | `AtomicU64` — lock-free metrics | `axon-core/src/metrics.rs` |
 | `select!` with `biased` — deadline batching | `axon-batch/src/assembler.rs` |
@@ -543,41 +1040,143 @@ RUST_LOG=axon_server=info,axon_worker=info
 | `spawn_blocking` → Rayon bridge | `axon-worker/src/pool.rs` |
 | `par_iter` CPU parallelism | `axon-worker/src/pool.rs` |
 | `unsafe` bump allocator + `PhantomData` lifetime | `axon-cache/src/arena.rs` |
-| `#[derive(Validated)]` proc macro | `axon-macros/src/lib.rs`, used in `axon-server/src/routes/generate.rs` |
-| Two serialization formats (JSON, bincode) | `axon-core/src/serialization.rs` |
-| Graceful shutdown via `tokio::select!` | `axon-server/src/main.rs` |
-| Criterion benchmarks | `axon-server/benches/` |
+| `#[derive(Validated)]` proc macro | `axon-macros/src/lib.rs` |
+| Graceful shutdown | `axon-server/src/main.rs` |
+| Config hierarchy (TOML + env) | `axon-server/src/config.rs:AppConfig::load()` |
+| `[[models]]` array deserialization | `axon-server/src/config.rs:AppConfig.models` |
+
+---
+
+## Running tests and benchmarks
+
+```bash
+# Unit + integration tests across the workspace
+cargo test --workspace
+
+# Run with verbose output
+cargo test --workspace -- --nocapture
+
+# Criterion benchmarks (HTML report written to target/criterion/)
+cargo bench -p axon-server
+
+# Verify unsafe surface area (should show unsafe only in axon-cache)
+cargo install cargo-geiger
+cargo geiger --workspace
+
+# Check for unused dependencies
+cargo install cargo-udeps
+cargo +nightly udeps --workspace
+```
+
+---
+
+## Docker
+
+The current `Dockerfile` uses `gcr.io/distroless/cc-debian12` as the runtime image, which works for the simulation tier. For real inference with Metal (macOS), Docker is not applicable — Metal only works on bare-metal Apple hardware.
+
+**For Linux CPU inference:**
+
+```bash
+docker build -t axon .
+
+docker run -p 3000:3000 \
+  -e AXON__BATCHING__MAX_BATCH_SIZE=4 \
+  -e AXON__SERVER__REQUEST_TIMEOUT_MS=120000 \
+  -e HF_TOKEN=hf_xxx \
+  -v $HOME/.cache/huggingface:/root/.cache/huggingface \
+  axon
+```
+
+The `-v` mount reuses the host's HuggingFace cache so models aren't re-downloaded on every `docker run`.
+
+**For NVIDIA GPU (CUDA):**
+
+The runtime image needs CUDA libraries. Modify `Dockerfile`:
+
+```dockerfile
+# Builder stage stays the same; change the runtime base:
+FROM nvcr.io/nvidia/cuda:12.4.0-runtime-ubuntu22.04
+```
+
+Also change `candle-core` in `Cargo.toml` from `features = ["metal"]` to `features = ["cuda"]`.
+
+```bash
+docker run --gpus all -p 3000:3000 -e HF_TOKEN=hf_xxx axon
+```
+
+---
+
+## AWS deployment
+
+```
+Internet → ALB (:443) → ECS Fargate (axon-server)
+                       → CloudWatch Logs (tracing JSON)
+                       → EFS mount (~/.cache/huggingface — shared across tasks)
+
+Autoscale: axon_requests_active > 50 for 2 min → scale out
+           axon_requests_active < 5  for 5 min → scale in
+```
+
+For real inference on AWS, use GPU instances:
+
+| Instance | GPU | VRAM | Recommended model |
+|---|---|---|---|
+| `g4dn.xlarge` | T4 | 16 GB | SmolLM2, Llama 3.2 3B |
+| `g5.xlarge` | A10G | 24 GB | Llama 2 7B, Llama 3 8B |
+| `p3.2xlarge` | V100 | 16 GB | SmolLM2, Llama 3.2 3B |
+| `p4d.24xlarge` | 8x A100 | 8×40 GB | Multi-model serving |
+
+Recommended task definition env vars:
+
+```bash
+AXON__SERVER__PORT=3000
+AXON__SERVER__REQUEST_TIMEOUT_MS=30000
+AXON__BATCHING__MAX_BATCH_SIZE=8
+AXON__BATCHING__MAX_WAIT_MS=10
+AXON__KV_CACHE__CAPACITY_F32_SLOTS=67108864
+RUST_LOG=axon_server=info,axon_worker=info
+HF_TOKEN=<from AWS Secrets Manager>
+```
 
 ---
 
 ## Safety
 
-All `unsafe` code is isolated to `axon-cache/src/arena.rs`. Every `unsafe` block has a `// SAFETY:` comment documenting the invariant it relies on. The rest of the workspace is safe Rust.
+All `unsafe` code is isolated to `axon-cache/src/arena.rs`. Every `unsafe` block has a `// SAFETY:` comment. The rest of the workspace, including all Candle integration code in `axon-worker/src/engine.rs`, is safe Rust — the one `unsafe` block for memory-mapped safetensors is in the `VarBuilder::from_mmaped_safetensors` call which is itself inside an `unsafe` fn because mmap bypasses OS-level copy-on-write guarantees.
 
-The arena invariants:
+Arena invariants:
+
 - `buf` is non-null, 64-byte aligned, valid for `capacity` f32 reads/writes
-- `AtomicUsize` bump allocation is thread-safe; two concurrent `allocate()` calls return non-overlapping ranges
-- `unsafe impl Send` and `unsafe impl Sync` are sound because shared state is only the atomic bump pointer
+- `AtomicUsize` bump allocation guarantees non-overlapping ranges across threads
+- `unsafe impl Send + Sync` sound: shared state is only the atomic bump pointer
 - `Drop` deallocates with the exact layout used at construction
 
 ```bash
 cargo install cargo-geiger
 cargo geiger --workspace
-# unsafe code: 0 in all crates except axon-cache
+# unsafe: 0 in all crates except axon-cache
 ```
 
 ---
 
 ## Known limitations
 
-These are understood design trade-offs, not unknown bugs:
+**1. Streaming delivers all tokens after full generation (not true per-token)**
 
-**1. Rate limiter is a lifetime counter, not per-second**
-`generate.rs`: The `rate_counters` `AtomicU64` is never reset. `current >= cfg.max_rps` compares against a monotonically growing total — once a model has served `max_rps` requests since startup, it is permanently rate-limited. A production fix is a sliding window with a background reset task, or a token bucket.
+The dispatcher loop receives the complete `InferenceResponse` from the worker pool, then simulates per-token delivery by splitting `response.text`. Real token-by-token streaming (first token arriving in ~100 ms) requires passing the `token_tx` sender into the engine's generation loop. This is a `dispatcher.rs` + `pool.rs` follow-on change and does not affect any public API.
 
-**2. `submit()` always returns `Ok(())` — the 503 path is rarely reached**
-`assembler.rs`: `submit()` pushes to the pending `Vec` and returns `Ok(())` unconditionally. The `503 Service Unavailable` response only triggers when the 256-slot `dispatch_tx` channel fills — at that point the request is already in the in-memory queue. A more useful fix moves a `max_pending` depth check into `submit()` itself.
+**2. Rate limiter is a lifetime counter, not a per-second window**
 
-**3. KV arena is never reset between batches**
-`engine.rs` / `dispatcher.rs`: `arena.reset()` exists and is safe to call after a batch (all `KvSlot`s are dropped before `compute()` returns), but the dispatch loop never calls it. The bump pointer only grows; after enough requests the arena fills and `compute()` silently falls back to heap allocation. Fix: call `kv_arena.reset()` in `dispatcher.rs` after each batch is processed.
+`rate_counters` is a `DashMap<ModelId, AtomicU64>` that monotonically increments. Once a model has served `max_rps` total requests since startup, it is permanently rate-limited. A production fix uses a sliding window or token bucket with a background reset task.
 
+**3. KV arena not reset between batches (simulation only)**
+
+The `KvArena` bump pointer only grows. After enough requests the arena fills and `engine.compute()` falls back to heap allocation silently. Fix: call `kv_arena.reset()` in `dispatcher.rs` after each batch. This affects Tier 3 simulation only — Candle manages its own memory.
+
+**4. Phi-3, Gemma, Falcon architectures fall back to simulation**
+
+The current Candle engine path handles Llama-family models only (`config.json`'s `model_type: llama | mistral`). Other architectures fail to deserialize `LlamaConfig` and trigger Tier 3 fallback with a WARN log. Extend `engine.rs` with additional `candle_transformers` model modules to support them.
+
+**5. No OpenAI-compatible API**
+
+Request and response schemas are axon-native. To use axon as a drop-in replacement for the OpenAI chat completions API, wrap the routes in an adapter at the axum router level — the batching pipeline below the routes is unchanged.

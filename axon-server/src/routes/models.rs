@@ -13,20 +13,35 @@ pub async fn list_models(
     Json(registry.values().cloned().collect())
 }
 
-/// POST /v1/models/load — exclusive write lock, insert new model config.
+/// POST /v1/models/load — register a model config and initialise its engine.
+///
+/// The engine init (including any model download) runs on a blocking thread to
+/// avoid stalling the async runtime during potentially long downloads.
 pub async fn load_model(
     State(state): State<Arc<AppState>>,
     Json(config): Json<ModelConfig>,
 ) -> StatusCode {
     let id = config.id.clone();
+
+    // Register the config so routes can inspect it immediately.
     {
         let mut registry = state.model_registry.write().await;
-        registry.insert(id.clone(), config);
+        registry.insert(id.clone(), config.clone());
     }
+
+    // Initialise the inference engine (downloads weights if needed).
+    // spawn_blocking keeps model loading off the Tokio async thread pool.
+    let pool = state.worker_pool.clone();
+    let arena = state.kv_arena.clone();
+    tokio::task::spawn_blocking(move || {
+        pool.add_engine(config, arena);
+    });
+
     // Initialise per-model rate counter.
     state
         .rate_counters
         .entry(id)
         .or_insert_with(|| AtomicU64::new(0));
+
     StatusCode::CREATED
 }

@@ -4,6 +4,7 @@ use axon_core::{
     domain::{ModelConfig, ModelId},
     metrics::MetricsStore,
 };
+use axon_worker::pool::WorkerPool;
 use dashmap::DashMap;
 use std::collections::HashMap;
 use std::sync::{atomic::AtomicU64, Arc};
@@ -33,6 +34,10 @@ pub struct AppState {
 
     /// App-level configuration.
     pub config: AppConfig,
+
+    /// Worker pool — exposed so `POST /v1/models/load` can create a real engine
+    /// at runtime rather than just updating the config registry.
+    pub worker_pool: Arc<WorkerPool>,
 }
 
 impl AppState {
@@ -40,6 +45,7 @@ impl AppState {
         config: AppConfig,
         assembler: Arc<BatchAssembler>,
         kv_arena: Arc<KvArena>,
+        worker_pool: Arc<WorkerPool>,
     ) -> Self {
         AppState {
             model_registry: Arc::new(RwLock::new(HashMap::new())),
@@ -48,6 +54,7 @@ impl AppState {
             kv_arena,
             rate_counters: Arc::new(DashMap::new()),
             config,
+            worker_pool,
         }
     }
 }
