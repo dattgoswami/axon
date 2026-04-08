@@ -1,6 +1,6 @@
 # axon
 
-> Production-grade async AI inference server in Rust — real LLM inference via HuggingFace Candle, dynamic request batching, SSE token streaming, multi-model registry, Prometheus metrics, and a Rayon worker pool.
+> Production-grade async AI inference server in Rust — real LLM inference via HuggingFace Candle, dynamic request batching, SSE token streaming, multi-model registry, Prometheus metrics, a Rayon worker pool, and TurboQuant KV cache compression for 7× longer context windows.
 
 axon ships with a **three-tier inference engine** that degrades gracefully:
 
@@ -26,6 +26,7 @@ The server **always starts**. Tier selection is logged at startup. Every layer b
 - [Runtime model loading](#runtime-model-loading)
 - [Use cases](#use-cases)
 - [Workspace layout](#workspace-layout)
+- [TurboQuant KV cache compression](#turboquant-kv-cache-compression)
 - [Architecture decisions](#architecture-decisions)
 - [Key concepts by location](#key-concepts-by-location)
 - [Running tests and benchmarks](#running-tests-and-benchmarks)
@@ -573,6 +574,13 @@ threads = 0
 # Real Candle inference ignores this value (Candle manages its own tensor memory).
 capacity_f32_slots = 1048576
 
+[kv_quantization]
+# TurboQuant KV cache compression. Disabled by default.
+# When enabled, the QuantizedKvArena is sized to the same byte budget as the f32 arena
+# (capacity_f32_slots × 4 bytes), but stores ~7× more tokens at 4-bit.
+enabled = false
+bits    = 4     # 4 = zero quality loss (paper result); 3 = 9× compression, minor degradation
+
 # ── [[models]] — one block per model to pre-load at startup ──────────────────
 #
 # All fields except `id` have defaults; you only need to set what differs
@@ -885,7 +893,10 @@ axon/
 ├── axon-worker/         WorkerPool — spawn_blocking → Rayon CPU bridge
 │                        InferenceEngine — three-tier Candle/simulation engine
 ├── axon-cache/          KvArena — 64-byte-aligned bump allocator
+│                        QuantizedKvArena — byte-level bump allocator for compressed KV slots
 │                        ALL unsafe code in the repo is isolated here
+├── axon-quant/          TurboQuant algorithm — rotation, codebooks, MSE/Prod encode/decode,
+│                        bit packing, slot serialisation (no server deps; pure algorithm crate)
 ├── axon-macros/         proc macros: #[derive(Validated)], #[inference_route], schema!{}
 └── axon-server/         axum 0.7 HTTP server
     ├── src/
@@ -907,10 +918,126 @@ Dependency graph (no cycles):
 ```
 axon-server → axon-batch  → axon-core
            → axon-worker → axon-cache
+                         → axon-quant
                          → axon-core
            → axon-macros
            → axon-cache
            → axon-core
+```
+
+---
+
+## TurboQuant KV cache compression
+
+### The problem it solves
+
+Without compression, every generated token costs ~128 KB of KV cache memory (for a 128-dimensional head). The default 256 MB arena fills after roughly 2,000 tokens and inference degrades to heap allocation. Long-context tasks — summarising a long document, multi-turn chat, needle-in-haystack retrieval — are effectively out of reach.
+
+TurboQuant compresses the KV cache on the fly, with no training and no accuracy loss at 4-bit, letting the same 256 MB arena hold 14,000+ tokens instead.
+
+### How it works (briefly)
+
+TurboQuant is a two-stage vector quantizer from Google Research (ICLR 2026):
+
+1. **Random rotation** — multiply the KV vector by a random orthogonal matrix Π. This spreads the energy uniformly across coordinates, so each one looks like an independent Gaussian. That makes scalar quantization provably near-optimal.
+2. **Per-coordinate quantization** — apply a precomputed Lloyd-Max codebook (1–4 bits per coordinate). The codebook is fixed and tiny; there is nothing to learn or fine-tune.
+
+The optional **TurboQuantProd** variant adds a third step: a 1-bit QJL sketch of the quantization residual. This makes attention dot-products unbiased in expectation — important for long-context needle-in-haystack tasks where a slightly wrong attention score can cause the model to miss the relevant token.
+
+### What was implemented — `axon-quant`
+
+`axon-quant` is a standalone Rust crate (no HTTP or server dependencies) containing the full algorithm:
+
+| Module | What it does |
+|---|---|
+| `codebook.rs` | Lloyd-Max centroid tables for b=1,2,3,4 bits; `Codebook` trait with binary-search `quantize` / `dequantize` |
+| `rotation.rs` | `TurboQuantState` — holds the rotation matrix Π (built once at engine init via QR factorisation); `rotate` / `unrotate`; `next_bits()` for 3.5-bit alternation |
+| `mse.rs` | `mse_encode` / `mse_decode` — MSE-optimal path; returns `MseEncoded { packed_indices, bits, dim }` |
+| `prod.rs` | `prod_encode` / `prod_decode` — inner-product-optimal path; stores MSE part + QJL sketch + residual norm; attention scores are unbiased |
+| `pack.rs` | `pack_bits` / `unpack_bits` — sub-byte bit packing for arbitrary bit-widths 1–8 |
+| `slot.rs` | Slot header serialisation — method byte, bits, dim, residual norm, packed indices, optional QJL bytes |
+| `arena.rs` | `QuantizedKvArena` — same bump-allocator pattern as `KvArena` but over raw `u8`; `allocate(bytes)` → `QuantizedKvSlot` |
+| `error.rs` | `QuantError` — `DimMismatch`, `UnsupportedBits`, `PackingError` |
+
+### Compression ratios and context window gains
+
+| Mode | Bits/coord | KV compression | 256 MB arena context | Quality |
+|---|---|---|---|---|
+| None (f16) | 16 | 1× | ~2,000 tokens | Baseline |
+| TurboQuantMse b=4 | 4 | **7.1×** | **~14,000 tokens** | Zero loss (paper Table 1) |
+| TurboQuantMse b=3.5 (alternating) | 3.5 | **8×** | **~16,000 tokens** | Zero loss (paper result) |
+| TurboQuantMse b=3 | 3 | 9.1× | ~18,000 tokens | Minor degradation on long tasks |
+| TurboQuantProd b=4 | ~4 | 2.8× | ~5,600 tokens | Unbiased attention — use for NIAH tasks |
+
+The 3.5-bit target is achieved by `TurboQuantState::next_bits()` alternating between returning 3 and 4 via an atomic counter. Exact per-vector alternation order is not load-bearing for quality.
+
+### Enabling TurboQuant
+
+The feature is **disabled by default**. To enable it, add to `config/default.toml`:
+
+```toml
+[kv_quantization]
+enabled = true
+bits    = 4       # 4 = zero quality loss; alternate 3/4 by setting to 3 (see next_bits)
+```
+
+Per-model override inside a `[[models]]` block:
+
+```toml
+[[models]]
+id      = "llama3-8b"
+hf_repo = "meta-llama/Meta-Llama-3-8B-Instruct"
+dtype   = "f16"
+device  = "metal"
+dim     = 4096
+
+[models.kv_quant]
+method         = "turbo_quant_mse"   # or "turbo_quant_prod" for unbiased attention
+bits           = 4
+rotation_seed  = 0xDEADBEEFCAFEBABE  # same seed → same rotation matrix across restarts
+```
+
+When enabled, three new Prometheus metrics appear:
+
+```
+axon_kv_quant_encodes_total           # cumulative encode operations
+axon_kv_quant_encode_latency_us_total # cumulative µs spent encoding
+axon_quant_arena_utilization_ratio    # quant arena fill fraction (0.0–1.0)
+```
+
+### Slot memory layout
+
+Each compressed KV vector is stored in a `QuantizedKvSlot` with this binary layout:
+
+```
+Offset  Size   Field
+0       1 B    method  (0 = MSE, 1 = Prod)
+1       1 B    bits
+2       2 B    dim     (u16 little-endian)
+4       4 B    residual_norm (f32; 0.0 for MSE)
+8       N B    packed_indices    N = ceil(dim × bits / 8)
+8+N     dim B  qjl_sketch        one i8 per coord; only present for Prod variant
+```
+
+Example slot sizes at d=128 (one KV head):
+
+| Variant | Bytes/slot | vs f16 (256 B) |
+|---|---|---|
+| MSE b=4 | 72 B | 3.6× smaller |
+| MSE b=3 | 56 B | 4.6× smaller |
+| Prod b=4 | 184 B | 1.4× smaller + unbiased |
+
+### Running the quantization benchmarks
+
+```bash
+# Encode/decode latency and arena throughput
+cargo bench -p axon-server quant_throughput
+
+# Unit tests for the algorithm crate
+cargo test -p axon-quant
+
+# Round-trip quality gate (debug builds only — checks ‖x - decode(encode(x))‖² ≤ 1.1 × theoretical bound)
+cargo test -p axon-quant -- --nocapture
 ```
 
 ---
@@ -1021,6 +1148,10 @@ The `WorkerPool`, `BatchAssembler`, `dispatcher`, and all HTTP routes remain unc
 | 011 | `hf-hub` for weight management | Handles auth, sharding, caching, retries; no manual download logic |
 | 012 | Memory-mapped safetensors (`unsafe`) | Avoids loading entire model into heap; OS pages in only accessed weights |
 | 013 | `anyhow` for engine errors → simulation fallback | Library errors (candle) are opaque; we only need the message string to log and degrade |
+| 014 | TurboQuant as a standalone `axon-quant` crate | Pure algorithm with no server deps; independently testable; can be benchmarked or reused without pulling in axum/Candle |
+| 015 | One `TurboQuantState` per engine (not per layer) | Rotation matrix is 128² × 4 B = 65 KB; shared via `Arc` across Rayon threads at zero clone cost |
+| 016 | Disabled by default (`kv_quantization.enabled = false`) | Allows users to opt in after verifying the baseline; avoids surprising behaviour changes on existing deployments |
+| 017 | `QuantizedKvArena` separate from `KvArena` | Keeps the existing unsafe bump allocator unchanged; separation of concerns between f32 slots and raw byte slots |
 
 ---
 
@@ -1044,6 +1175,13 @@ The `WorkerPool`, `BatchAssembler`, `dispatcher`, and all HTTP routes remain unc
 | Graceful shutdown | `axon-server/src/main.rs` |
 | Config hierarchy (TOML + env) | `axon-server/src/config.rs:AppConfig::load()` |
 | `[[models]]` array deserialization | `axon-server/src/config.rs:AppConfig.models` |
+| TurboQuant rotation matrix init | `axon-quant/src/rotation.rs:TurboQuantState::new()` |
+| TurboQuant MSE encode/decode | `axon-quant/src/mse.rs:mse_encode()` / `mse_decode()` |
+| TurboQuant Prod (unbiased attention) | `axon-quant/src/prod.rs:prod_encode()` / `prod_decode()` |
+| Lloyd-Max codebooks (b=1..4) | `axon-quant/src/codebook.rs` |
+| Sub-byte bit packing | `axon-quant/src/pack.rs:pack_bits()` / `unpack_bits()` |
+| Quantized KV slot layout | `axon-quant/src/slot.rs` |
+| Quantized bump allocator | `axon-quant/src/arena.rs:QuantizedKvArena` |
 
 ---
 
