@@ -579,7 +579,7 @@ capacity_f32_slots = 1048576
 # When enabled, the QuantizedKvArena is sized to the same byte budget as the f32 arena
 # (capacity_f32_slots × 4 bytes), but stores ~7× more tokens at 4-bit.
 enabled = false
-bits    = 4     # 4 = zero quality loss (paper result); 3 = 9× compression, minor degradation
+bits    = 4     # 4 = no quality loss in the paper, not measured here; 3 = 9× compression, minor degradation
 
 # ── [[models]] — one block per model to pre-load at startup ──────────────────
 #
@@ -963,9 +963,9 @@ The optional **TurboQuantProd** variant adds a third step: a 1-bit QJL sketch of
 
 | Mode | Bits/coord | KV compression | 256 MB arena context | Quality |
 |---|---|---|---|---|
-| None (f16) | 16 | 1× | ~2,000 tokens | Baseline |
-| TurboQuantMse b=4 | 4 | **7.1×** | **~14,000 tokens** | Zero loss (paper Table 1) |
-| TurboQuantMse b=3.5 (alternating) | 3.5 | **8×** | **~16,000 tokens** | Zero loss (paper result) |
+| None (f32) | 32 | 1× | ~2,000 tokens | Baseline |
+| TurboQuantMse b=4 | 4 | **7.1×** | **~14,000 tokens** | No loss reported in the paper (Table 1); not measured here |
+| TurboQuantMse b=3.5 (alternating) | 3.5 | **8×** | **~16,000 tokens** | No loss reported in the paper; not measured here |
 | TurboQuantMse b=3 | 3 | 9.1× | ~18,000 tokens | Minor degradation on long tasks |
 | TurboQuantProd b=4 | ~4 | 2.8× | ~5,600 tokens | Unbiased attention — use for NIAH tasks |
 
@@ -978,7 +978,7 @@ The feature is **disabled by default**. To enable it, add to `config/default.tom
 ```toml
 [kv_quantization]
 enabled = true
-bits    = 4       # 4 = zero quality loss; alternate 3/4 by setting to 3 (see next_bits)
+bits    = 4       # 4 = no quality loss in the paper, not measured here; alternate 3/4 by setting to 3 (see next_bits)
 ```
 
 Per-model override inside a `[[models]]` block:
@@ -1318,3 +1318,7 @@ The current Candle engine path handles Llama-family models only (`config.json`'s
 **5. No OpenAI-compatible API**
 
 Request and response schemas are axon-native. To use axon as a drop-in replacement for the OpenAI chat completions API, wrap the routes in an adapter at the axum router level — the batching pipeline below the routes is unchanged.
+
+## License
+
+[Apache-2.0](LICENSE).
