@@ -25,5 +25,11 @@ hf-hub              = { workspace = true }
 tokenizers          = { workspace = true }
 serde_json          = { workspace = true }
 
+# Metal only compiles on Apple platforms.
+[target.'cfg(target_os = "macos")'.dependencies]
+candle-core         = { workspace = true, features = ["metal"] }
+candle-nn           = { workspace = true, features = ["metal"] }
+candle-transformers = { workspace = true, features = ["metal"] }
+
 [dev-dependencies]
 uuid = { workspace = true }
