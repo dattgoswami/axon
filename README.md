@@ -99,7 +99,7 @@ Expected inference speed on Apple Silicon with Metal (f16):
 | A100 80 GB | 80 GB | Llama 2 70B f16 (barely) | Production cloud |
 | H100 80 GB | 80 GB | Llama 2 70B f16 | Fastest available |
 
-To use CUDA, change `device = "cuda:0"` in the model config and add `features = ["cuda"]` to the `candle-core` workspace dep instead of `metal`.
+To use CUDA, change `device = "cuda:0"` in the model config and add `features = ["cuda"]` to the `candle-core` workspace dep in `Cargo.toml`.
 
 ### CPU-only (Linux, Windows, Intel Mac)
 
@@ -204,7 +204,7 @@ export HF_HOME=/Volumes/SSD/hf-cache
 
 No GPU, no internet, no token required. Works on any machine.
 
-**Prerequisites:** Rust 1.75+ (`rustup update stable`)
+**Prerequisites:** Rust 1.85+ (`rustup update stable`)
 
 ```bash
 git clone https://github.com/dattgoswami/axon
@@ -1228,7 +1228,7 @@ cargo +nightly udeps --workspace
 
 ## Docker
 
-The current `Dockerfile` uses `gcr.io/distroless/cc-debian12` as the runtime image, which works for the simulation tier. For real inference with Metal (macOS), Docker is not applicable — Metal only works on bare-metal Apple hardware.
+The `Dockerfile` builds a CPU image on `gcr.io/distroless/cc-debian12`. It runs real models on the CPU, or the simulation if you mount a config that asks for it. Metal isn't available inside Docker, so on a Mac run axon directly to use the GPU.
 
 **For Linux CPU inference:**
 
@@ -1254,7 +1254,7 @@ The runtime image needs CUDA libraries. Modify `Dockerfile`:
 FROM nvcr.io/nvidia/cuda:12.4.0-runtime-ubuntu22.04
 ```
 
-Also change `candle-core` in `Cargo.toml` from `features = ["metal"]` to `features = ["cuda"]`.
+Also add `features = ["cuda"]` to `candle-core` in the workspace `Cargo.toml`.
 
 ```bash
 docker run --gpus all -p 3000:3000 -e HF_TOKEN=hf_xxx axon

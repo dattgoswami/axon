@@ -1,39 +1,27 @@
+# syntax=docker/dockerfile:1
+
 # ── Stage 1: Build ──────────────────────────────────────────────────────────
-FROM rust:1.78-slim AS builder
+# Keep this on the same Debian release as the runtime image, so glibc matches.
+FROM rust:1.94-slim-bookworm AS builder
 WORKDIR /app
 
-# Cache dependency compilation separately from source.
-COPY Cargo.toml Cargo.lock ./
-COPY axon-core/Cargo.toml   axon-core/
-COPY axon-batch/Cargo.toml  axon-batch/
-COPY axon-worker/Cargo.toml axon-worker/
-COPY axon-cache/Cargo.toml  axon-cache/
-COPY axon-macros/Cargo.toml axon-macros/
-COPY axon-server/Cargo.toml axon-server/
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends pkg-config libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
 
-# Create stub src files so cargo can resolve the workspace without full sources.
-RUN for crate in axon-core axon-batch axon-worker axon-cache axon-server; do \
-      mkdir -p $crate/src && echo "fn main() {}" > $crate/src/main.rs; \
-    done && \
-    mkdir -p axon-macros/src && echo "" > axon-macros/src/lib.rs
+# .dockerignore limits this to the manifests, the axon-* crates and config.
+COPY . .
 
-RUN cargo build --release -p axon-server 2>/dev/null; true
-
-# Now copy real sources and rebuild (only changed crates recompile).
-COPY axon-core/src   axon-core/src/
-COPY axon-batch/src  axon-batch/src/
-COPY axon-worker/src axon-worker/src/
-COPY axon-cache/src  axon-cache/src/
-COPY axon-macros/src axon-macros/src/
-COPY axon-server/src axon-server/src/
-COPY config          config/
-
-RUN cargo build --release -p axon-server
+# The cache mounts keep dependencies compiled between builds.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/app/target \
+    cargo build --release --locked -p axon-server \
+    && cp target/release/axon-server /axon-server
 
 # ── Stage 2: Runtime ─────────────────────────────────────────────────────────
 FROM gcr.io/distroless/cc-debian12
 WORKDIR /
-COPY --from=builder /app/target/release/axon-server /axon-server
-COPY --from=builder /app/config /config
+COPY --from=builder /axon-server /axon-server
+COPY config /config
 EXPOSE 3000
 ENTRYPOINT ["/axon-server"]

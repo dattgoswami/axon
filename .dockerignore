@@ -1,0 +1,7 @@
+# Allow only what the build needs. New axon-* crates are picked up automatically.
+*
+!Cargo.toml
+!Cargo.lock
+!axon-*
+!config
+**/target

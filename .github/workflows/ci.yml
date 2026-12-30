@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --workspace
+      - run: cargo test --locked --workspace --features axon-server/kv-quant
+
+  # The tests above never load a model, so they pass even if real inference is broken.
+  real-model:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --release -p axon-worker --test real_model -- --ignored
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t axon .
+      - name: Start it in simulation mode and send a request
+        run: |
+          mkdir sim
+          { cat config/default.toml; printf '\n[[models]]\nid = "default"\ndevice = "simulation"\ndim = 64\n'; } > sim/default.toml
+          docker run -d --name axon -p 3000:3000 -v "$PWD/sim:/config:ro" axon
+          curl -fsS --retry 30 --retry-delay 1 --retry-all-errors localhost:3000/v1/health
+          curl -fsS localhost:3000/v1/generate -H 'Content-Type: application/json' \
+            -d '{"id":"00000000-0000-0000-0000-000000000001","model_id":"default","prompt":"Hello","max_tokens":20,"temperature":0,"stream":false}' \
+            | tee reply.json
+          grep -q '"tokens_generated":20' reply.json
+      - if: failure()
+        run: docker logs axon
