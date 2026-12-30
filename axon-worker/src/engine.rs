@@ -12,7 +12,8 @@
 //!             2. mistralai/Mistral-7B-Instruct-v0.3    (~14 GB,  Llama arch)
 //!
 //! Tier 3 — ndarray simulation (original behavior, always available)
-//!           falls back here if Candle init fails for any reason:
+//!           config.device is "simulation" → used directly, nothing is downloaded.
+//!           Otherwise falls back here if Candle init fails for any reason:
 //!           no network, no GPU, OOM, unsupported model arch, missing token, etc.
 //!           Logs WARN on fallback; compute() is identical to the original engine.
 //! ```
@@ -52,6 +53,10 @@ pub struct InferenceEngine {
     quant_arena: Arc<QuantizedKvArena>,
 }
 
+/// `ModelConfig::device` value that selects the simulation tier outright, so
+/// tests, benches and offline demos never touch the network.
+pub const SIMULATION_DEVICE: &str = "simulation";
+
 // ── Private engine variants ───────────────────────────────────────────────────
 
 enum EngineInner {
@@ -59,11 +64,18 @@ enum EngineInner {
     Simulation { weight_matrix: Array2<f32> },
 }
 
+impl EngineInner {
+    fn simulation(config: &ModelConfig) -> Self {
+        EngineInner::Simulation { weight_matrix: build_weight_matrix(config.dim.max(64)) }
+    }
+}
+
 struct CandleState {
     device: candle_core::Device,
     dtype: candle_core::DType,
     tokenizer: tokenizers::Tokenizer,
-    eos_token_id: u32,
+    /// Tokens that end generation. Some models declare more than one.
+    eos_token_ids: Vec<u32>,
     /// Mutex needed: `Cache` is created per-request, but `Llama` may contain
     /// layer norm buffers that accumulate state. Mutex serialises concurrent
     /// requests through the same engine — fine for a development server where
@@ -115,42 +127,44 @@ impl InferenceEngine {
     }
 
     fn build(config: ModelConfig, kv_arena: Arc<KvArena>) -> Self {
-        match try_build_candle(&config) {
-            Ok(state) => {
-                tracing::info!(
-                    model_id = %config.id,
-                    hf_repo = %config.hf_repo,
-                    device = %config.device,
-                    "real inference engine ready"
-                );
-                InferenceEngine {
-                    config,
-                    inner: EngineInner::Candle(state),
-                    kv_arena,
-                    #[cfg(feature = "kv-quant")]
-                    quant_state: None,
-                    #[cfg(feature = "kv-quant")]
-                    quant_arena: Arc::new(QuantizedKvArena::new(1)), // placeholder; replaced in new()
+        let inner = if config.device == SIMULATION_DEVICE {
+            tracing::info!(model_id = %config.id, "simulation requested — no model will be loaded");
+            EngineInner::simulation(&config)
+        } else {
+            match try_build_candle(&config) {
+                Ok(state) => {
+                    tracing::info!(
+                        model_id = %config.id,
+                        hf_repo = %config.hf_repo,
+                        device = %config.device,
+                        "real inference engine ready"
+                    );
+                    EngineInner::Candle(state)
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        model_id = %config.id,
+                        error = %e,
+                        "real inference unavailable — using ndarray simulation"
+                    );
+                    EngineInner::simulation(&config)
                 }
             }
-            Err(e) => {
-                tracing::warn!(
-                    model_id = %config.id,
-                    error = %e,
-                    "real inference unavailable — using ndarray simulation"
-                );
-                let dim = config.dim.max(64);
-                InferenceEngine {
-                    config,
-                    inner: EngineInner::Simulation { weight_matrix: build_weight_matrix(dim) },
-                    kv_arena,
-                    #[cfg(feature = "kv-quant")]
-                    quant_state: None,
-                    #[cfg(feature = "kv-quant")]
-                    quant_arena: Arc::new(QuantizedKvArena::new(1)), // placeholder; replaced in new()
-                }
-            }
+        };
+        InferenceEngine {
+            config,
+            inner,
+            kv_arena,
+            #[cfg(feature = "kv-quant")]
+            quant_state: None,
+            #[cfg(feature = "kv-quant")]
+            quant_arena: Arc::new(QuantizedKvArena::new(1)), // placeholder; replaced in new()
         }
+    }
+
+    /// True when responses come from a loaded model rather than the simulation.
+    pub fn is_real(&self) -> bool {
+        matches!(self.inner, EngineInner::Candle(_))
     }
 
     /// Run inference for one request. Infallible — errors degrade to empty text.
@@ -158,14 +172,13 @@ impl InferenceEngine {
     pub fn compute(&self, req: &InferenceRequest) -> InferenceResponse {
         match &self.inner {
             EngineInner::Candle(state) => {
+                // Quantizing this tier's KV cache needs access to candle's private
+                // `Cache::kvs`, so only the simulation tier uses the quant arena.
                 #[cfg(feature = "kv-quant")]
-                {
-                    compute_candle_quant(state, req, &self.quant_state, &self.quant_arena, &self.config)
+                if self.quant_state.is_some() {
+                    tracing::debug!("kv-quant has no effect on the Candle tier");
                 }
-                #[cfg(not(feature = "kv-quant"))]
-                {
-                    compute_candle(state, req)
-                }
+                compute_candle(state, req)
             }
             EngineInner::Simulation { weight_matrix } => {
                 #[cfg(feature = "kv-quant")]
@@ -226,11 +239,7 @@ fn try_build_candle(config: &ModelConfig) -> anyhow::Result<CandleState> {
     let tokenizer = tokenizers::Tokenizer::from_file(&tokenizer_path)
         .map_err(|e| anyhow::anyhow!("tokenizer load failed: {e}"))?;
 
-    // Determine EOS token — try common token strings, fallback to ID 2.
-    let eos_token_id = ["</s>", "<|end_of_text|>", "<|endoftext|>", "<eos>"]
-        .iter()
-        .find_map(|t| tokenizer.token_to_id(t))
-        .unwrap_or(2);
+    let eos_token_ids = eos_token_ids(&llama_config, &tokenizer);
 
     // Download weight shards and memory-map them.
     let weight_files = download_weight_shards(&repo)?;
@@ -244,10 +253,30 @@ fn try_build_candle(config: &ModelConfig) -> anyhow::Result<CandleState> {
         device,
         dtype,
         tokenizer,
-        eos_token_id,
+        eos_token_ids,
         model: std::sync::Mutex::new(model),
         llama_config,
     })
+}
+
+/// End-of-sequence tokens: the model's `config.json` is authoritative. Guessing
+/// from token names is only for configs that omit it, because a vocabulary can
+/// contain several EOS-like names (SmolLM2 has `<|endoftext|>` = 0 but ends
+/// replies with `<|im_end|>` = 2).
+fn eos_token_ids(
+    config: &candle_transformers::models::llama::Config,
+    tokenizer: &tokenizers::Tokenizer,
+) -> Vec<u32> {
+    use candle_transformers::models::llama::LlamaEosToks;
+    match &config.eos_token_id {
+        Some(LlamaEosToks::Single(id)) => vec![*id],
+        Some(LlamaEosToks::Multiple(ids)) => ids.clone(),
+        None => ["</s>", "<|end_of_text|>", "<|endoftext|>", "<eos>"]
+            .iter()
+            .find_map(|t| tokenizer.token_to_id(t))
+            .into_iter()
+            .collect(),
+    }
 }
 
 /// Try open models (no token required) in size order. Returns the repo string
@@ -367,105 +396,60 @@ fn compute_candle(state: &CandleState, req: &InferenceRequest) -> InferenceRespo
 }
 
 fn run_generation(state: &CandleState, req: &InferenceRequest) -> anyhow::Result<(String, u32)> {
-    use candle_core::{DType, Tensor};
-    use candle_transformers::models::llama::Cache;
+    use candle_core::Tensor;
+    use candle_transformers::{generation::LogitsProcessor, models::llama::Cache};
 
     // 1. Tokenize prompt.
     let encoding = state
         .tokenizer
         .encode(req.prompt.as_str(), true)
         .map_err(|e| anyhow::anyhow!("tokenize: {e}"))?;
-    let prompt_ids: Vec<u32> = encoding.get_ids().to_vec();
+    let prompt_ids = encoding.get_ids();
+    anyhow::ensure!(!prompt_ids.is_empty(), "empty prompt");
 
-    // 2. Create a fresh KV cache for this request.
-    let mut cache = Cache::new(false, state.dtype, &state.llama_config, &state.device)?;
+    // 2. Create a fresh KV cache for this request. It must be enabled: the
+    //    decode loop below feeds one token at a time, so without the cache the
+    //    model would see only that token and none of the context before it.
+    let mut cache = Cache::new(true, state.dtype, &state.llama_config, &state.device)?;
 
-    // 3. Lock the model for this request's duration.
+    // 3. Greedy at temperature 0, otherwise sample. Seeded from the request ID,
+    //    so resending a request reproduces its output.
+    let mut sampler = LogitsProcessor::new(
+        req.id.as_u128() as u64,
+        (req.temperature > 0.0).then_some(f64::from(req.temperature)),
+        None,
+    );
+
+    // 4. Lock the model for this request's duration.
     let model = state
         .model
         .lock()
         .map_err(|_| anyhow::anyhow!("model mutex poisoned"))?;
 
-    // 4. Prefill: feed prompt tokens one at a time to populate the KV cache.
-    //    We only need the logits from the very last prompt position.
-    let prompt_len = prompt_ids.len();
-    let mut last_logits: Option<Tensor> = None;
-
-    for (pos, &token_id) in prompt_ids.iter().enumerate() {
-        let input = Tensor::new(&[token_id], &state.device)?.unsqueeze(0)?;
-        let logits = model.forward(&input, pos, &mut cache)?;
-        if pos == prompt_len - 1 {
-            last_logits = Some(logits);
-        }
-    }
-
-    // 5. Sample the first generated token from the last prompt position.
-    let first_logits = last_logits
-        .ok_or_else(|| anyhow::anyhow!("empty prompt"))?;
-    let first_logits = squeeze_logits(first_logits)?;
-    let first_logits = first_logits.to_dtype(DType::F32)?;
-
-    let mut generated_ids: Vec<u32> = Vec::with_capacity(req.max_tokens as usize);
-    let first_token = sample_token(&first_logits, req.temperature)?;
-    generated_ids.push(first_token);
-
-    // 6. Autoregressive generation loop.
-    let mut pos = prompt_len;
-    while generated_ids.len() < req.max_tokens as usize {
-        let last_token = *generated_ids.last().unwrap();
-        if last_token == state.eos_token_id {
+    // 5. Prefill with the whole prompt, then decode one token at a time.
+    //    `forward` returns [1, vocab] logits for the last position it was given.
+    let max_tokens = req.max_tokens as usize;
+    let mut generated_ids: Vec<u32> = Vec::with_capacity(max_tokens);
+    let mut input = Tensor::new(prompt_ids, &state.device)?.unsqueeze(0)?;
+    let mut pos = 0;
+    while generated_ids.len() < max_tokens {
+        let logits = model.forward(&input, pos, &mut cache)?.squeeze(0)?;
+        pos += input.dim(1)?;
+        let next_token = sampler.sample(&logits)?;
+        if state.eos_token_ids.contains(&next_token) {
             break;
         }
-
-        let input = Tensor::new(&[last_token], &state.device)?.unsqueeze(0)?;
-        let logits = model.forward(&input, pos, &mut cache)?;
-        let logits = squeeze_logits(logits)?;
-        let logits = logits.to_dtype(DType::F32)?;
-        let next_token = sample_token(&logits, req.temperature)?;
         generated_ids.push(next_token);
-        pos += 1;
+        input = Tensor::new(&[next_token], &state.device)?.unsqueeze(0)?;
     }
 
-    // 7. Strip trailing EOS.
-    if generated_ids.last() == Some(&state.eos_token_id) {
-        generated_ids.pop();
-    }
-
-    // 8. Decode token IDs → string.
+    // 6. Decode token IDs → string.
     let text = state
         .tokenizer
         .decode(&generated_ids, true)
         .map_err(|e| anyhow::anyhow!("decode: {e}"))?;
 
     Ok((text, generated_ids.len() as u32))
-}
-
-/// Squeeze logits from [1, 1, vocab] or [1, vocab] down to [vocab].
-fn squeeze_logits(logits: candle_core::Tensor) -> anyhow::Result<candle_core::Tensor> {
-    let rank = logits.dims().len();
-    let logits = if rank == 3 {
-        logits.squeeze(0)?.squeeze(0)?
-    } else if rank == 2 {
-        logits.squeeze(0)?
-    } else {
-        logits
-    };
-    Ok(logits)
-}
-
-/// Argmax (temperature == 0) or multinomial sampling (temperature > 0).
-fn sample_token(logits: &candle_core::Tensor, temperature: f32) -> anyhow::Result<u32> {
-    use candle_core::D;
-    if temperature <= 1e-7 {
-        Ok(logits.argmax(D::Minus1)?.to_scalar::<u32>()?)
-    } else {
-        // Temperature scaling then softmax.
-        let scaled = (logits / temperature as f64)?;
-        let probs = candle_nn::ops::softmax(&scaled, D::Minus1)?;
-        // Argmax of probabilities approximates multinomial for a simple implementation.
-        // For true sampling, swap in candle_transformers::generation::LogitsProcessor.
-        Ok(probs.argmax(D::Minus1)?.to_scalar::<u32>()?)
-    }
 }
 
 // ── Tier 3: ndarray simulation (original behavior) ────────────────────────────
@@ -549,108 +533,6 @@ fn build_weight_matrix(dim: usize) -> Array2<f32> {
 // ── Tier 1/2 + Tier 3: TurboQuant variants (compiled only with kv-quant) ──────
 
 #[cfg(feature = "kv-quant")]
-fn compute_candle_quant(
-    state: &CandleState,
-    req: &InferenceRequest,
-    quant_state: &Option<Arc<TurboQuantState>>,
-    quant_arena: &Arc<QuantizedKvArena>,
-    config: &ModelConfig,
-) -> InferenceResponse {
-    let start = std::time::Instant::now();
-    match run_generation_quant(state, req, quant_state, quant_arena, config) {
-        Ok((text, token_count)) => InferenceResponse {
-            id: req.id,
-            model_id: req.model_id.clone(),
-            text,
-            tokens_generated: token_count,
-            latency_ms: start.elapsed().as_millis() as u64,
-        },
-        Err(e) => {
-            tracing::error!(model_id = %req.model_id, error = %e, "candle+quant generation failed");
-            InferenceResponse {
-                id: req.id,
-                model_id: req.model_id.clone(),
-                text: String::new(),
-                tokens_generated: 0,
-                latency_ms: start.elapsed().as_millis() as u64,
-            }
-        }
-    }
-}
-
-/// Candle generation with post-generation KV quantization.
-///
-/// After the generation loop completes, the KV tensors accumulated in `cache`
-/// are extracted, flattened, and encoded into the `quant_arena` for diagnostic
-/// accounting and future multi-turn support.
-///
-/// The inner loop is unchanged — quantization doesn't affect generation quality
-/// in this design (it encodes the cache after inference, not during).
-#[cfg(feature = "kv-quant")]
-fn run_generation_quant(
-    state: &CandleState,
-    req: &InferenceRequest,
-    quant_state: &Option<Arc<TurboQuantState>>,
-    quant_arena: &Arc<QuantizedKvArena>,
-    config: &ModelConfig,
-) -> anyhow::Result<(String, u32)> {
-    use candle_core::{DType, Tensor};
-    use candle_transformers::models::llama::Cache;
-
-    let encoding = state
-        .tokenizer
-        .encode(req.prompt.as_str(), true)
-        .map_err(|e| anyhow::anyhow!("tokenize: {e}"))?;
-    let prompt_ids: Vec<u32> = encoding.get_ids().to_vec();
-    let mut cache = Cache::new(false, state.dtype, &state.llama_config, &state.device)?;
-    let model = state.model.lock().map_err(|_| anyhow::anyhow!("model mutex poisoned"))?;
-
-    let prompt_len = prompt_ids.len();
-    let mut last_logits: Option<Tensor> = None;
-    for (pos, &token_id) in prompt_ids.iter().enumerate() {
-        let input = Tensor::new(&[token_id], &state.device)?.unsqueeze(0)?;
-        let logits = model.forward(&input, pos, &mut cache)?;
-        if pos == prompt_len - 1 {
-            last_logits = Some(logits);
-        }
-    }
-
-    let first_logits = last_logits.ok_or_else(|| anyhow::anyhow!("empty prompt"))?;
-    let first_logits = squeeze_logits(first_logits)?.to_dtype(DType::F32)?;
-    let mut generated_ids: Vec<u32> = Vec::with_capacity(req.max_tokens as usize);
-    generated_ids.push(sample_token(&first_logits, req.temperature)?);
-
-    let mut pos = prompt_len;
-    while generated_ids.len() < req.max_tokens as usize {
-        let last_token = *generated_ids.last().unwrap();
-        if last_token == state.eos_token_id { break; }
-        let input = Tensor::new(&[last_token], &state.device)?.unsqueeze(0)?;
-        let logits = model.forward(&input, pos, &mut cache)?;
-        let logits = squeeze_logits(logits)?.to_dtype(DType::F32)?;
-        generated_ids.push(sample_token(&logits, req.temperature)?);
-        pos += 1;
-    }
-    if generated_ids.last() == Some(&state.eos_token_id) {
-        generated_ids.pop();
-    }
-
-    // Post-generation KV quantization: candle_transformers::models::llama::Cache
-    // keeps its `kvs` field private — there is no accessor. Quantization for the
-    // Candle tier requires upstreaming a `kvs()` accessor or vendoring the model.
-    // The simulation tier (Tier 3) is fully quantized. Log once and continue.
-    if quant_state.is_some() {
-        tracing::debug!("kv-quant: Candle-tier KV extraction not yet available (kvs field is private); quant_arena unused for this request");
-        let _ = quant_arena; // suppress unused warning
-    }
-
-    let text = state
-        .tokenizer
-        .decode(&generated_ids, true)
-        .map_err(|e| anyhow::anyhow!("decode: {e}"))?;
-    Ok((text, generated_ids.len() as u32))
-}
-
-#[cfg(feature = "kv-quant")]
 fn compute_simulation_quant(
     config: &ModelConfig,
     weight_matrix: &Array2<f32>,
@@ -706,7 +588,7 @@ fn compute_simulation_quant(
 }
 
 /// Encode a hidden-state vector into the quantized arena.
-/// Used by both the simulation tier (as KV proxy) and the Candle tier.
+/// Used by the simulation tier, as a KV proxy.
 #[cfg(feature = "kv-quant")]
 fn encode_hidden_into_quant_arena(
     v: ndarray::ArrayView1<f32>,

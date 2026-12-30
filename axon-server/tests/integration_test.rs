@@ -20,6 +20,7 @@ async fn spawn_test_server() -> (String, tokio::task::JoinHandle<()>) {
         dim: 32,
         simulated_latency_ms: 0,
         max_rps: 0,
+        device: "simulation".into(),
         ..Default::default()
     };
     #[cfg(feature = "kv-quant")]
@@ -167,6 +168,7 @@ async fn test_load_model_and_list() {
             dim: 16,
             simulated_latency_ms: 0,
             max_rps: 0,
+            device: "simulation".into(),
             ..Default::default()
         })
         .send()

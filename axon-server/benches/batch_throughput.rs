@@ -31,6 +31,7 @@ fn bench_batch_throughput(c: &mut Criterion) {
             dim: 128,
             simulated_latency_ms: 0,
             max_rps: 0,
+            device: "simulation".into(),
             ..Default::default()
         };
         let pool = Arc::new(

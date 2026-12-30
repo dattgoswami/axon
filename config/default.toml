@@ -33,8 +33,15 @@ capacity_f32_slots = 1048576  # 4 MB — small default for dev; prod: 67108864 =
 # will automatically try open models in size order:
 #   1. HuggingFaceTB/SmolLM2-1.7B-Instruct  (no token, ~3.4 GB, Llama arch)
 #   2. mistralai/Mistral-7B-Instruct-v0.3    (no token, ~14 GB, Llama arch)
-# If all downloads fail (no network, no GPU), it silently falls back to the
-# original ndarray simulation — the server always starts.
+# If all downloads fail, it logs a warning and falls back to the ndarray
+# simulation, whose output starts with "[axon/sim]" — the server always starts.
+#
+# To skip downloads and use the simulation on purpose:
+#
+# [[models]]
+# id     = "default"
+# device = "simulation"
+# dim    = 64
 #
 # ── Open models (no HF_TOKEN required) ───────────────────────────────────────
 #

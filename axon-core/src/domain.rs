@@ -95,7 +95,7 @@ impl Default for KvQuantConfig {
 }
 
 /// Configuration for a model loaded into the registry.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelConfig {
     pub id: ModelId,
     /// Hidden dimension — controls compute cost in simulation (work ∝ dim²).
@@ -119,7 +119,8 @@ pub struct ModelConfig {
     /// Weight dtype: "f16", "bf16", "f32". Defaults to "f16".
     #[serde(default = "default_dtype")]
     pub dtype: String,
-    /// Compute device: "metal" (Apple Silicon), "cpu", "cuda:N".
+    /// Compute device: "metal" (Apple Silicon), "cpu", "cuda:N", or
+    /// "simulation" to skip model loading entirely.
     /// Defaults to "metal" on macOS, "cpu" elsewhere.
     #[serde(default = "default_device")]
     pub device: String,
@@ -129,6 +130,24 @@ pub struct ModelConfig {
     /// Only active when compiled with `--features kv-quant`.
     #[serde(default)]
     pub kv_quant: KvQuantConfig,
+}
+
+/// Same values as the serde defaults above. A derived `Default` would leave
+/// `revision`, `dtype` and `device` empty, which Hugging Face answers with 404.
+impl Default for ModelConfig {
+    fn default() -> Self {
+        ModelConfig {
+            id: ModelId::default(),
+            dim: 0,
+            simulated_latency_ms: 0,
+            max_rps: 0,
+            hf_repo: String::new(),
+            revision: default_revision(),
+            dtype: default_dtype(),
+            device: default_device(),
+            kv_quant: KvQuantConfig::default(),
+        }
+    }
 }
 
 fn default_revision() -> String { "main".to_string() }
@@ -185,4 +204,19 @@ impl<'de> Deserialize<'de> for TokenDimensions {
 pub enum WorkerMessage {
     BatchReady(Vec<InferenceRequest>),
     Shutdown,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rust_and_config_file_defaults_agree() {
+        let from_file: ModelConfig = serde_json::from_str(r#"{"id": ""}"#).unwrap();
+        assert_eq!(
+            serde_json::to_value(ModelConfig::default()).unwrap(),
+            serde_json::to_value(from_file).unwrap(),
+        );
+        assert_eq!(ModelConfig::default().revision, "main");
+    }
 }

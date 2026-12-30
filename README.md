@@ -8,7 +8,7 @@ axon ships with a **three-tier inference engine** that degrades gracefully:
 |---|---|---|
 | **1 — Candle + configured model** | `hf_repo` set in config + model reachable | Real LLM inference via HuggingFace Candle (Metal / CUDA / CPU) |
 | **2 — Candle + open-model autodiscovery** | `hf_repo` empty, network available | Downloads SmolLM2-1.7B or Mistral-7B automatically (no token required) |
-| **3 — ndarray simulation** | No network / no GPU / unsupported arch | Original fast simulation — `work ∝ dim² × max_tokens`; server always starts |
+| **3 — ndarray simulation** | `device = "simulation"`, or no network / unsupported arch | Original fast simulation — `work ∝ dim² × max_tokens`; server always starts |
 
 The server **always starts**. Tier selection is logged at startup. Every layer below the engine — batching, back-pressure, streaming, arena memory, HTTP routes — is unchanged across all three tiers.
 
@@ -209,6 +209,19 @@ No GPU, no internet, no token required. Works on any machine.
 ```bash
 git clone https://github.com/dattgoswami/axon
 cd axon
+```
+
+Add this to `config/default.toml`. Without it, axon downloads SmolLM2-1.7B (~3.4 GB) on first start and
+serves real output:
+
+```toml
+[[models]]
+id     = "default"
+device = "simulation"   # load no model
+dim    = 64
+```
+
+```bash
 cargo run --release -p axon-server
 ```
 
@@ -216,12 +229,14 @@ Expected startup output:
 
 ```
 WARN  axon_server: HF_TOKEN not set — gated models (Llama 2/3/3.2) will fail; open models autodiscovered automatically
-WARN  axon_worker::engine: real inference unavailable — using ndarray simulation, model_id: default, error: all autodiscovery candidates unreachable — falling back to simulation
+INFO  axon_worker::engine: simulation requested — no model will be loaded, model_id: default
 INFO  axon_server: axon starting port=3000
 INFO  axon_server: listening on 0.0.0.0:3000
 ```
 
-The WARN messages are expected — axon is falling back to simulation because there's no network or token configured. The server is fully functional.
+The HTTP API behaves the same as with a real model, but the text is a placeholder that always starts with `[axon/sim]`.
+
+axon also falls back to simulation when a model can't be loaded, and logs `real inference unavailable` with the reason. If you see `[axon/sim]` when you expected real output, check the log for that line.
 
 ### Test the simulation
 
@@ -703,7 +718,7 @@ All fields except `id` have defaults — you only need to set fields that differ
   "hf_repo":               "string — HuggingFace repo (default: empty = autodiscover)",
   "revision":              "string — git ref (default: main)",
   "dtype":                 "string — f16 | bf16 | f32 (default: f16)",
-  "device":                "string — metal | cpu | cuda:N (default: metal on macOS, cpu elsewhere)",
+  "device":                "string — metal | cpu | cuda:N | simulation (default: metal on macOS, cpu elsewhere)",
   "dim":                   "integer — hidden_size from config.json (default: 0; unused by real engine)",
   "simulated_latency_ms":  "integer — artificial delay, ms (default: 0)",
   "max_rps":               "integer — rate cap, 0 = unlimited (default: 0)"
@@ -1088,7 +1103,7 @@ struct CandleState {
     device: candle_core::Device,          // Metal / CUDA / CPU
     dtype: candle_core::DType,            // F16 / BF16 / F32
     tokenizer: tokenizers::Tokenizer,     // HF fast tokenizer
-    eos_token_id: u32,                    // token that stops generation
+    eos_token_ids: Vec<u32>,              // tokens that stop generation, from config.json
     model: Mutex<Llama>,                  // model weights — Mutex serialises concurrent requests
     llama_config: llama::Config,          // kept to create per-request Cache
 }
@@ -1193,6 +1208,9 @@ cargo test --workspace
 
 # Run with verbose output
 cargo test --workspace -- --nocapture
+
+# Real inference (downloads SmolLM2-135M on first run, ~270 MB, no token)
+cargo test --release -p axon-worker --test real_model -- --ignored
 
 # Criterion benchmarks (HTML report written to target/criterion/)
 cargo bench -p axon-server

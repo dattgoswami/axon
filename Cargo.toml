@@ -30,7 +30,7 @@ ndarray          = "0.15"
 candle-core         = { version = "0.8", features = ["metal"] }
 candle-nn           = { version = "0.8", features = ["metal"] }
 candle-transformers = { version = "0.8", features = ["metal"] }
-hf-hub              = { version = "0.3", features = ["tokio"] }
+hf-hub              = { version = "0.4.3", features = ["tokio"] }
 tokenizers          = { version = "0.20", default-features = false, features = ["onig"] }
 dashmap          = "5"
 tokio-stream     = { version = "0.1", features = ["full"] }
